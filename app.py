@@ -18,6 +18,7 @@ from src.config import (
 )
 from src.exporter import CHOICE_SYMBOLS
 from src.harness import CheckpointManager, save_uploaded_input
+from src.llm_client import fetch_available_gemini_models
 from src.schemas import StudyGuideDraft
 from src.workflow import StudyGuideWorkflowRunner
 
@@ -67,6 +68,7 @@ def _init_session_state() -> None:
         "last_result": None,
         "user_answers": {},
         "graded": False,
+        "available_models": list(AVAILABLE_GEMINI_MODELS),
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -128,10 +130,34 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
         # 4) 모델 라우팅 & Thinking Level 설정
         st.subheader("모델 라우팅 & Thinking Level")
         with st.expander("단계별 Gemini 모델 / Thinking 설정", expanded=False):
+            if not mock_mode and effective_api_key:
+                if st.button("내 API 키의 사용 가능 모델 불러오기", use_container_width=True):
+                    try:
+                        live_models = fetch_available_gemini_models(effective_api_key)
+                        if live_models:
+                            st.session_state["available_models"] = live_models
+                            st.success(f"사용 가능한 모델 {len(live_models)}개를 불러왔습니다.")
+                        else:
+                            st.warning("조회된 모델이 없어 기본 프리셋을 유지합니다.")
+                    except Exception as exc:
+                        st.error(f"모델 목록 조회 실패: {exc}")
+
+            model_options: list[str] = st.session_state.get(
+                "available_models", list(AVAILABLE_GEMINI_MODELS)
+            )
+
+            def _pick_default(preferred: list[str], fallback_idx: int) -> int:
+                for cand in preferred:
+                    if cand in model_options:
+                        return model_options.index(cand)
+                return min(fallback_idx, len(model_options) - 1)
+
             light_model = st.selectbox(
                 "경량 모델 (단원 추출/요약)",
-                options=AVAILABLE_GEMINI_MODELS,
-                index=0,
+                options=model_options,
+                index=_pick_default(
+                    ["gemini-3.5-flash-lite", "gemini-flash-latest"], 0
+                ),
             )
             light_thinking = st.selectbox(
                 "경량 Thinking Level",
@@ -141,8 +167,10 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
 
             standard_model = st.selectbox(
                 "일반 모델 (통합/객관식 출제)",
-                options=AVAILABLE_GEMINI_MODELS,
-                index=1,
+                options=model_options,
+                index=_pick_default(
+                    ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash-lite"], 1
+                ),
             )
             standard_thinking = st.selectbox(
                 "일반 Thinking Level",
@@ -152,8 +180,10 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
 
             verifier_model = st.selectbox(
                 "검증 모델 (독립 Verifier)",
-                options=AVAILABLE_GEMINI_MODELS,
-                index=2,
+                options=model_options,
+                index=_pick_default(
+                    ["gemini-3.1-pro-preview", "gemini-pro-latest", "gemini-3.8-flash"], 2
+                ),
             )
             verifier_thinking = st.selectbox(
                 "검증 Thinking Level",

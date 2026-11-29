@@ -47,6 +47,8 @@ _NON_RETRYABLE_KEYWORDS = (
     "400",
     "401",
     "403",
+    "404",
+    "not_found",
     "invalid_argument",
     "permission_denied",
     "unauthenticated",
@@ -92,21 +94,53 @@ def _build_thinking_config(types_module: Any, model: str, thinking_level: Thinki
     if thinking_cls is None:
         return None
 
-    # Gemini 3 계열은 thinking_level 사용, Gemini 2.5 계열은 thinking_budget 매핑
-    if "gemini-3" in model.lower():
+    lowered = model.lower()
+    # 레거시 Gemini 2.5 계열만 thinking_budget 사용, Gemini 3+/4+/latest 계열은 thinking_level 사용
+    if "gemini-2.5" in lowered:
+        budget = THINKING_LEVEL_TO_BUDGET.get(thinking_level, 1024)
         try:
-            return thinking_cls(thinking_level=thinking_level.upper())
+            return thinking_cls(thinking_budget=budget)
         except Exception:
-            try:
-                return thinking_cls(thinking_level=thinking_level)
-            except Exception:
-                return None
+            return None
 
-    budget = THINKING_LEVEL_TO_BUDGET.get(thinking_level, 1024)
+    level_enum = getattr(types_module, "ThinkingLevel", None)
+    level_value = (
+        getattr(level_enum, thinking_level.upper(), thinking_level.upper())
+        if level_enum is not None
+        else thinking_level.upper()
+    )
     try:
-        return thinking_cls(thinking_budget=budget)
+        return thinking_cls(thinking_level=level_value)
     except Exception:
-        return None
+        try:
+            return thinking_cls(thinking_level=thinking_level)
+        except Exception:
+            return None
+
+
+def fetch_available_gemini_models(api_key: str) -> list[str]:
+    """사용자 API 키로 실제 generateContent 호출이 가능한 Gemini 모델 목록을 조회한다."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return []
+    from google import genai  # type: ignore
+
+    client = genai.Client(api_key=clean_key)
+    models: list[str] = []
+    for item in client.models.list():
+        name = getattr(item, "name", "") or ""
+        short_name = name.removeprefix("models/")
+        if not short_name.startswith("gemini-"):
+            continue
+        if any(skip in short_name for skip in ("embedding", "imagen", "veo", "tts", "audio", "live", "robotics", "computer-use")):
+            continue
+        supported = getattr(item, "supported_actions", None) or getattr(
+            item, "supported_generation_methods", None
+        )
+        if supported and not any("generateContent" in str(m) for m in supported):
+            continue
+        models.append(short_name)
+    return sorted(dict.fromkeys(models), reverse=True)
 
 
 class GeminiStructuredClient:
@@ -174,6 +208,7 @@ class GeminiStructuredClient:
 
         backoff_delays = [1, 2, 4]
         last_exc: Exception | None = None
+        thinking_stripped = False
 
         for attempt in range(len(backoff_delays) + 1):
             try:
@@ -202,6 +237,17 @@ class GeminiStructuredClient:
                 )
             except Exception as exc:
                 last_exc = exc
+                err_lower = str(exc).lower()
+                # 일부 프리뷰/경량 모델이 특정 thinking_level을 지원하지 않을 경우 thinking_config 제외 후 1회 재시도
+                if (
+                    not thinking_stripped
+                    and "thinking_config" in config_kwargs
+                    and "thinking" in err_lower
+                ):
+                    thinking_stripped = True
+                    config_kwargs.pop("thinking_config", None)
+                    gen_config = types.GenerateContentConfig(**config_kwargs)
+                    continue
                 if attempt < len(backoff_delays) and is_transient_error(exc):
                     time.sleep(backoff_delays[attempt])
                     continue

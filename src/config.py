@@ -22,18 +22,18 @@ OUTPUTS_DIR: Path = WORKSPACE_ROOT / "outputs"
 CHECKPOINTS_DIR: Path = WORKSPACE_ROOT / "checkpoints"
 LOGS_DIR: Path = WORKSPACE_ROOT / "logs"
 
-# 지원하는 Gemini 모델 프리셋
+# 지원하는 Gemini 모델 프리셋 (2026년 최신 Gemini API 모델 기준)
 AVAILABLE_GEMINI_MODELS: list[str] = [
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-3.1-pro-preview",
+    "gemini-flash-latest",
+    "gemini-pro-latest",
 ]
 
 THINKING_LEVELS: list[ThinkingLevel] = ["minimal", "low", "medium", "high"]
 
-# Gemini 2.5 계열 Thinking Budget 매핑 (Gemini 3 계열은 thinking_level 직접 사용)
+# 레거시 Gemini 2.5 계열 호환용 Thinking Budget 매핑 (Gemini 3+/latest 계열은 thinking_level 직접 사용)
 THINKING_LEVEL_TO_BUDGET: dict[ThinkingLevel, int] = {
     "minimal": 0,
     "low": 1024,
@@ -43,11 +43,11 @@ THINKING_LEVEL_TO_BUDGET: dict[ThinkingLevel, int] = {
 
 # 모델별 100만 토큰당 예상 단가 (USD: input, output)
 MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
-    "gemini-2.5-flash-lite": (0.10, 0.40),
-    "gemini-2.5-flash": (0.30, 2.50),
-    "gemini-2.5-pro": (1.25, 10.00),
-    "gemini-3-flash-preview": (0.50, 3.00),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-3.8-flash": (0.75, 3.75),
     "gemini-3.1-pro-preview": (2.00, 12.00),
+    "gemini-flash-latest": (0.75, 3.75),
+    "gemini-pro-latest": (2.00, 12.00),
     "mock-gemini": (0.00, 0.00),
 }
 
@@ -96,17 +96,17 @@ class PipelineConfig:
 
     # 작업별 모델 라우팅
     light_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_LIGHT_MODEL", "gemini-2.5-flash-lite")
+        default_factory=lambda: os.getenv("GEMINI_LIGHT_MODEL", "gemini-3.5-flash-lite")
     )
     light_thinking: ThinkingLevel = "low"
 
     standard_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_STANDARD_MODEL", "gemini-2.5-flash")
+        default_factory=lambda: os.getenv("GEMINI_STANDARD_MODEL", "gemini-3.8-flash")
     )
     standard_thinking: ThinkingLevel = "medium"
 
     verifier_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_VERIFIER_MODEL", "gemini-2.5-pro")
+        default_factory=lambda: os.getenv("GEMINI_VERIFIER_MODEL", "gemini-3.1-pro-preview")
     )
     verifier_thinking: ThinkingLevel = "high"
 
