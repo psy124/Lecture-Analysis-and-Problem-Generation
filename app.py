@@ -575,7 +575,7 @@ def _render_tab_logs_and_quality(result: dict[str, Any]) -> None:
 def main() -> None:
     """Streamlit 앱 메인 엔트리포인트."""
     st.set_page_config(
-        page_title="전공 강의 요점정리 & 객관식 예상문제 생성기",
+        page_title="강의 자료 요약정리 & 객관식 예상문제 생성기",
         page_icon="📚",
         layout="wide",
     )
@@ -583,7 +583,7 @@ def main() -> None:
 
     config, effective_api_key = _render_sidebar()
 
-    st.title("전공 강의 요점정리 & 객관식 예상문제 생성기")
+    st.title("강의 자료 요약정리 & 객관식 예상문제 생성기")
     st.caption(
         "LangGraph 결정론적 Workflow · Long Context / Hybrid RAG(KURE-v1 + BM25 + RRF) 자동 분기 · "
         "Multi-Provider LLM (Gemini / OpenAI / Claude / OpenAI 호환) · Bounded Evaluator-Optimizer"
