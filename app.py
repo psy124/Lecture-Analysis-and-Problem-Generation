@@ -17,7 +17,7 @@ from src.config import (
     get_env_api_key,
 )
 from src.exporter import CHOICE_SYMBOLS
-from src.harness import CheckpointManager, save_uploaded_input
+from src.harness import save_uploaded_input
 from src.llm_client import fetch_available_gemini_models
 from src.schemas import StudyGuideDraft
 from src.workflow import StudyGuideWorkflowRunner
@@ -75,8 +75,8 @@ def _init_session_state() -> None:
             st.session_state[key] = val
 
 
-def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
-    """좌측 사이드바: 실행 모드, API 키, 출제 옵션, 모델 라우팅, 예산 가드레일, 체크포인트 재개."""
+def _render_sidebar() -> tuple[PipelineConfig, str]:
+    """좌측 사이드바: 실행 모드, API 키, 출제 옵션, 모델 라우팅."""
     with st.sidebar:
         st.header("실행 설정")
 
@@ -191,33 +191,6 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
                 index=THINKING_LEVELS.index("high"),
             )
 
-        st.divider()
-
-        # 5) 체크포인트 재개 (Resume)
-        st.subheader("체크포인트 재개 (Resume)")
-        cp_manager = CheckpointManager()
-        checkpoints = cp_manager.list_checkpoints()
-        resume_run_id: str | None = None
-        trigger_resume = False
-
-        if checkpoints:
-            option_labels = [
-                f"{cp['run_id']} | {cp['lecture_title']} ({cp['status']}, 마지막={cp['last_completed_node'] or '시작 전'})"
-                for cp in checkpoints
-            ]
-            selected_idx = st.selectbox(
-                "이전 실행 선택",
-                options=list(range(len(checkpoints))),
-                format_func=lambda idx: option_labels[idx],
-            )
-            resume_run_id = checkpoints[selected_idx]["run_id"]
-            trigger_resume = st.button(
-                "선택한 실행 이어서 재개 (Resume)",
-                use_container_width=True,
-            )
-        else:
-            st.caption("저장된 체크포인트가 아직 없습니다.")
-
     config = PipelineConfig(
         mock_mode=mock_mode,
         num_questions=int(num_questions),
@@ -230,7 +203,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
         verifier_thinking=verifier_thinking,  # type: ignore[arg-type]
         # 예산 가드레일(max_rounds=3, max_tokens=120_000, max_cost_usd=1.00)은 PipelineConfig 기본값으로 자동 적용
     )
-    return config, effective_api_key, resume_run_id, trigger_resume
+    return config, effective_api_key
 
 
 def _execute_workflow_with_live_ui(
@@ -240,7 +213,6 @@ def _execute_workflow_with_live_ui(
     lecture_title: str | None = None,
     input_paths: list[Path] | None = None,
     run_id: str | None = None,
-    resume_run_id: str | None = None,
 ) -> dict[str, Any]:
     """st.status와 진행 바로 실시간 상태를 표시하며 LangGraph 워크플로우를 실행한다."""
     progress_bar = st.progress(0.0, text="워크플로우 초기화 중...")
@@ -290,14 +262,11 @@ def _execute_workflow_with_live_ui(
             api_key=api_key,
             progress_callback=on_progress,
         )
-        if resume_run_id:
-            result = runner.resume(resume_run_id)
-        else:
-            result = runner.run(
-                lecture_title=lecture_title or "전공 강의 요약",
-                input_files=input_paths or [],
-                run_id=run_id,
-            )
+        result = runner.run(
+            lecture_title=lecture_title or "전공 강의 요약",
+            input_files=input_paths or [],
+            run_id=run_id,
+        )
 
         stop_label = STOP_REASON_LABELS.get(
             result.get("stop_reason", ""), result.get("stop_reason", "완료")
@@ -518,7 +487,7 @@ def main() -> None:
     )
     _init_session_state()
 
-    config, effective_api_key, resume_run_id, trigger_resume = _render_sidebar()
+    config, effective_api_key = _render_sidebar()
 
     st.title("전공 강의 요점정리 & 객관식 예상문제 생성기")
     st.caption(
@@ -551,23 +520,6 @@ def main() -> None:
             type="primary",
             use_container_width=True,
         )
-
-    # 체크포인트 재개 실행
-    if trigger_resume and resume_run_id:
-        if not config.mock_mode and not effective_api_key:
-            st.error("실제 Gemini API 모드에서는 GEMINI_API_KEY가 필요합니다.")
-        else:
-            try:
-                result = _execute_workflow_with_live_ui(
-                    config=config,
-                    api_key=effective_api_key,
-                    resume_run_id=resume_run_id,
-                )
-                st.session_state["last_result"] = result
-                st.session_state["user_answers"] = {}
-                st.session_state["graded"] = False
-            except Exception as exc:
-                st.error(f"체크포인트 재개 중 오류 발생: {exc}")
 
     # 신규 실행
     if run_clicked:
