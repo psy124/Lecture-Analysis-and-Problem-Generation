@@ -8,14 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from src.config import PipelineConfig
+from src.config import PipelineConfig, detect_provider_from_api_key
 from src.harness import (
     CheckpointManager,
     resolve_input_path,
     resolve_output_txt_path,
     save_uploaded_input,
 )
-from src.llm_client import is_transient_error
+from src.llm_client import (
+    MultiProviderStructuredClient,
+    extract_json_object_text,
+    is_transient_error,
+)
 from src.preprocess import (
     extract_keywords,
     load_and_preprocess_files,
@@ -259,3 +263,38 @@ def test_checkpoint_resume_from_middle_node() -> None:
     draft = StudyGuideDraft.model_validate(resumed["draft"])
     assert len(draft.mcqs) == 5
     assert all(len(mcq.choices) == 5 for mcq in draft.mcqs)
+
+
+def test_multi_provider_key_detection_and_validation() -> None:
+    """멀티 제공사(Gemini/OpenAI/Claude/OpenAI 호환) 키 자동 감지, JSON 추출 및 초기화 검증을 확인한다."""
+    assert detect_provider_from_api_key("AIzaSyTestKey123") == "gemini"
+    assert detect_provider_from_api_key("sk-ant-api03-test") == "anthropic"
+    assert detect_provider_from_api_key("sk-or-v1-test") == "openai_compatible"
+    assert detect_provider_from_api_key("gsk_test123") == "openai_compatible"
+    assert detect_provider_from_api_key("sk-proj-test123") == "openai"
+
+    # 코드 펜스/설명 포함 응답에서 순수 JSON 추출 검증
+    wrapped = '설명 텍스트\n```json\n{"key": "value", "num": 1}\n```\n끝'
+    assert json.loads(extract_json_object_text(wrapped)) == {"key": "value", "num": 1}
+
+    # 제공사별 필수 인증/URL 검증
+    with pytest.raises(PermissionError):
+        MultiProviderStructuredClient(api_key="", mock_mode=False, provider="openai")
+
+    with pytest.raises(PermissionError):
+        MultiProviderStructuredClient(api_key="", mock_mode=False, provider="anthropic")
+
+    with pytest.raises(ValueError):
+        MultiProviderStructuredClient(
+            api_key="sk-or-test", mock_mode=False, provider="openai_compatible", base_url=""
+        )
+
+    # 로컬 Ollama(localhost)는 API 키 없이 초기화 가능
+    local_client = MultiProviderStructuredClient(
+        api_key="",
+        mock_mode=False,
+        provider="openai_compatible",
+        base_url="http://localhost:11434/v1",
+    )
+    assert local_client.provider == "openai_compatible"
+    assert local_client.base_url == "http://localhost:11434/v1"

@@ -283,7 +283,12 @@ class StudyGuideWorkflowRunner:
         progress_callback: ProgressCallback | None = None,
     ) -> None:
         self.config = config
-        self.client = GeminiStructuredClient(api_key=api_key, mock_mode=config.mock_mode)
+        self.client = GeminiStructuredClient(
+            api_key=api_key,
+            mock_mode=config.mock_mode,
+            provider=config.provider,
+            base_url=config.base_url,
+        )
         self.checkpoints = checkpoint_manager or CheckpointManager()
         self.progress_callback = progress_callback
 

@@ -1,4 +1,4 @@
-"""Google Gemini API(google-genai SDK) Structured Output 클라이언트, Exponential Backoff Retry 및 Mock 테스트 엔진."""
+"""멀티 제공사(Google Gemini / OpenAI / Anthropic Claude / OpenAI 호환 API) Structured Output 클라이언트 및 Mock 엔진."""
 
 from __future__ import annotations
 
@@ -11,7 +11,12 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from src.config import THINKING_LEVEL_TO_BUDGET, ThinkingLevel
+from src.config import (
+    PROVIDER_LABELS,
+    THINKING_LEVEL_TO_BUDGET,
+    ProviderName,
+    ThinkingLevel,
+)
 from src.preprocess import estimate_tokens, extract_keywords
 from src.schemas import (
     Citation,
@@ -29,17 +34,20 @@ from src.schemas import (
 T = TypeVar("T", bound=BaseModel)
 
 # 일시적 오류(재시도 대상) 판별 키워드 및 상태 코드
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 _RETRYABLE_KEYWORDS = (
     "429",
     "503",
     "504",
+    "529",
+    "overloaded",
     "resource_exhausted",
     "unavailable",
     "deadline_exceeded",
     "timed out",
     "timeout",
     "rate limit",
+    "rate_limit",
     "temporarily unavailable",
 )
 # 즉시 중단해야 하는 비재시도 오류 키워드
@@ -52,7 +60,10 @@ _NON_RETRYABLE_KEYWORDS = (
     "invalid_argument",
     "permission_denied",
     "unauthenticated",
+    "authentication",
     "api_key_invalid",
+    "invalid api key",
+    "incorrect api key",
     "api key not valid",
 )
 
@@ -69,7 +80,7 @@ class LLMCallResult:
 
 
 def is_transient_error(exc: Exception) -> bool:
-    """429, 503, timeout 등 일시적 오류만 True를 반환하고 입력/권한 오류는 즉시 False를 반환한다."""
+    """429, 503, 529, timeout 등 일시적 오류만 True를 반환하고 입력/권한 오류는 즉시 False를 반환한다."""
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     if isinstance(exc, (ValueError, PermissionError, KeyError, TypeError)):
@@ -88,14 +99,31 @@ def is_transient_error(exc: Exception) -> bool:
     return any(kw in msg for kw in _RETRYABLE_KEYWORDS)
 
 
-def _build_thinking_config(types_module: Any, model: str, thinking_level: ThinkingLevel):
+def extract_json_object_text(raw_text: str) -> str:
+    """모델 응답 문자열에서 코드 펜스나 부가 설명을 걷어내고 순수 JSON 객체 문자열만 추출한다."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("LLM으로부터 빈 응답을 수신했습니다.")
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
+    if text.startswith("{") and text.endswith("}"):
+        return text
+    first = text.find("{")
+    last = text.rfind("}")
+    if first != -1 and last != -1 and last > first:
+        return text[first : last + 1]
+    return text
+
+
+def _build_gemini_thinking_config(
+    types_module: Any, model: str, thinking_level: ThinkingLevel
+):
     """Gemini 모델 계열에 맞춰 ThinkingConfig를 안전하게 구성한다."""
     thinking_cls = getattr(types_module, "ThinkingConfig", None)
     if thinking_cls is None:
         return None
 
     lowered = model.lower()
-    # 레거시 Gemini 2.5 계열만 thinking_budget 사용, Gemini 3+/4+/latest 계열은 thinking_level 사용
     if "gemini-2.5" in lowered:
         budget = THINKING_LEVEL_TO_BUDGET.get(thinking_level, 1024)
         try:
@@ -118,55 +146,171 @@ def _build_thinking_config(types_module: Any, model: str, thinking_level: Thinki
             return None
 
 
-def fetch_available_gemini_models(api_key: str) -> list[str]:
-    """사용자 API 키로 실제 generateContent 호출이 가능한 Gemini 모델 목록을 조회한다."""
+def fetch_available_models(
+    provider: ProviderName,
+    api_key: str,
+    base_url: str = "",
+) -> list[str]:
+    """선택된 제공사와 사용자 API 키로 호출 가능한 모델 목록을 조회한다."""
     clean_key = (api_key or "").strip()
-    if not clean_key:
-        return []
-    from google import genai  # type: ignore
+    if provider == "gemini":
+        if not clean_key:
+            return []
+        from google import genai  # type: ignore
 
-    client = genai.Client(api_key=clean_key)
-    models: list[str] = []
-    for item in client.models.list():
-        name = getattr(item, "name", "") or ""
-        short_name = name.removeprefix("models/")
-        if not short_name.startswith("gemini-"):
-            continue
-        if any(skip in short_name for skip in ("embedding", "imagen", "veo", "tts", "audio", "live", "robotics", "computer-use")):
-            continue
-        supported = getattr(item, "supported_actions", None) or getattr(
-            item, "supported_generation_methods", None
-        )
-        if supported and not any("generateContent" in str(m) for m in supported):
-            continue
-        models.append(short_name)
-    return sorted(dict.fromkeys(models), reverse=True)
+        client = genai.Client(api_key=clean_key)
+        models: list[str] = []
+        for item in client.models.list():
+            name = getattr(item, "name", "") or ""
+            short_name = name.removeprefix("models/")
+            if not short_name.startswith("gemini-"):
+                continue
+            if any(
+                skip in short_name
+                for skip in (
+                    "embedding",
+                    "imagen",
+                    "veo",
+                    "tts",
+                    "audio",
+                    "live",
+                    "robotics",
+                    "computer-use",
+                )
+            ):
+                continue
+            supported = getattr(item, "supported_actions", None) or getattr(
+                item, "supported_generation_methods", None
+            )
+            if supported and not any("generateContent" in str(m) for m in supported):
+                continue
+            models.append(short_name)
+        return sorted(dict.fromkeys(models), reverse=True)
+
+    if provider in ("openai", "openai_compatible"):
+        import openai  # type: ignore
+
+        kwargs: dict[str, Any] = {
+            "api_key": clean_key or "not-needed",
+            "timeout": 20.0,
+            "max_retries": 0,
+        }
+        if provider == "openai_compatible":
+            if not base_url.strip():
+                return []
+            kwargs["base_url"] = base_url.strip()
+        elif not clean_key:
+            return []
+
+        client = openai.OpenAI(**kwargs)
+        resp = client.models.list()
+        models = []
+        for item in getattr(resp, "data", []):
+            mid = getattr(item, "id", "") or ""
+            if not mid:
+                continue
+            if provider == "openai":
+                if not any(mid.startswith(p) for p in ("gpt-", "o1", "o3", "o4", "chatgpt-")):
+                    continue
+                if any(
+                    skip in mid
+                    for skip in ("realtime", "audio", "transcribe", "tts", "image", "search")
+                ):
+                    continue
+            models.append(mid)
+        return sorted(dict.fromkeys(models), reverse=True)
+
+    if provider == "anthropic":
+        if not clean_key:
+            return []
+        import anthropic  # type: ignore
+
+        client = anthropic.Anthropic(api_key=clean_key, timeout=20.0, max_retries=0)
+        resp = client.models.list()
+        models = [getattr(item, "id", "") for item in getattr(resp, "data", []) if getattr(item, "id", "")]
+        return sorted(dict.fromkeys(models), reverse=True)
+
+    return []
 
 
-class GeminiStructuredClient:
-    """google-genai 공식 SDK 기반 Structured Output 클라이언트 (Mock 모드 완벽 지원)."""
+def fetch_available_gemini_models(api_key: str) -> list[str]:
+    """하위 호환용 래퍼: Gemini 사용 가능 모델 목록을 조회한다."""
+    return fetch_available_models("gemini", api_key)
 
-    def __init__(self, api_key: str | None = None, mock_mode: bool = False) -> None:
+
+class MultiProviderStructuredClient:
+    """Gemini / OpenAI / Anthropic Claude / OpenAI 호환 API 통합 Structured Output 클라이언트."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        mock_mode: bool = False,
+        provider: ProviderName = "gemini",
+        base_url: str = "",
+    ) -> None:
         self.mock_mode = mock_mode
+        self.provider: ProviderName = provider
+        self.base_url = (base_url or "").strip()
         # API 키는 인스턴스 메모리에만 유지하며 절대 로그/파일로 내보내지 않는다.
         self._api_key = (api_key or "").strip()
-        self._client = None
+        self._client: Any = None
 
-        if not self.mock_mode:
-            if not self._api_key:
-                raise PermissionError(
-                    "실제 Gemini API 모드를 사용하려면 GEMINI_API_KEY(.env 또는 사이드바 입력)가 필요합니다."
+        if self.mock_mode:
+            return
+
+        if self.provider == "openai_compatible":
+            if not self.base_url:
+                raise ValueError(
+                    "OpenAI 호환 API 모드를 사용하려면 Base URL(예: https://openrouter.ai/api/v1)을 입력해야 합니다."
                 )
+            is_local = "localhost" in self.base_url or "127.0.0.1" in self.base_url
+            if not self._api_key and not is_local:
+                raise PermissionError(
+                    "OpenAI 호환 API를 사용하려면 API 키가 필요합니다 (로컬 Ollama 제외)."
+                )
+            import openai  # type: ignore
+
+            self._client = openai.OpenAI(
+                api_key=self._api_key or "ollama",
+                base_url=self.base_url,
+                timeout=60.0,
+                max_retries=0,
+            )
+            return
+
+        if not self._api_key:
+            provider_label = PROVIDER_LABELS.get(self.provider, self.provider)
+            raise PermissionError(
+                f"{provider_label} 모드를 사용하려면 API 키(.env 또는 사이드바 입력)가 필요합니다."
+            )
+
+        if self.provider == "gemini":
             from google import genai  # type: ignore
             from google.genai import types  # type: ignore
 
-            # SDK 내부의 과도한 기본 재시도(attempts=5, max_delay=60s)와 무한 대기를 방지하고
-            # 본 클라이언트의 제어된 Timeout(60초) + Exponential Backoff(1s->2s->4s)만 적용한다.
             http_opts = types.HttpOptions(
                 timeout=60_000,
                 retry_options=types.HttpRetryOptions(attempts=1),
             )
             self._client = genai.Client(api_key=self._api_key, http_options=http_opts)
+        elif self.provider == "openai":
+            import openai  # type: ignore
+
+            self._client = openai.OpenAI(
+                api_key=self._api_key,
+                timeout=60.0,
+                max_retries=0,
+            )
+        elif self.provider == "anthropic":
+            import anthropic  # type: ignore
+
+            self._client = anthropic.Anthropic(
+                api_key=self._api_key,
+                timeout=60.0,
+                max_retries=0,
+            )
+        else:
+            raise ValueError(f"지원하지 않는 AI 제공사입니다: {self.provider}")
 
     def generate_structured(
         self,
@@ -179,7 +323,7 @@ class GeminiStructuredClient:
         temperature: float = 0.2,
         mock_context: dict[str, Any] | None = None,
     ) -> LLMCallResult:
-        """동기 구조화 출력 호출 (일시적 오류 시 1s -> 2s -> 4s Exponential Backoff)."""
+        """동기 구조화 출력 호출 (60초 타임아웃 + 일시적 오류 시 1s -> 2s -> 4s Backoff)."""
         start_ts = time.perf_counter()
 
         if self.mock_mode:
@@ -199,42 +343,48 @@ class GeminiStructuredClient:
                 latency_sec=elapsed,
             )
 
-        from google.genai import types  # type: ignore
-
-        thinking_cfg = _build_thinking_config(types, model, thinking_level)
-        config_kwargs: dict[str, Any] = {
-            "system_instruction": system_instruction,
-            "response_mime_type": "application/json",
-            "response_schema": response_schema,
-            "temperature": temperature,
-        }
-        if thinking_cfg is not None:
-            config_kwargs["thinking_config"] = thinking_cfg
-
-        gen_config = types.GenerateContentConfig(**config_kwargs)
-
         backoff_delays = [1, 2, 4]
         last_exc: Exception | None = None
-        thinking_stripped = False
         timeout_retries = 0
 
         for attempt in range(len(backoff_delays) + 1):
             try:
-                response = self._client.models.generate_content(
-                    model=model,
-                    contents=user_prompt,
-                    config=gen_config,
-                )
-                parsed = self._parse_response(response, response_schema)
-                usage = getattr(response, "usage_metadata", None)
-                in_tok = int(
-                    getattr(usage, "prompt_token_count", 0)
-                    or estimate_tokens(system_instruction + user_prompt)
-                )
-                out_tok = int(
-                    getattr(usage, "candidates_token_count", 0)
-                    or estimate_tokens(parsed.model_dump_json())
-                )
+                if self.provider == "gemini":
+                    parsed, in_tok, out_tok = self._call_gemini(
+                        model=model,
+                        thinking_level=thinking_level,
+                        system_instruction=system_instruction,
+                        user_prompt=user_prompt,
+                        response_schema=response_schema,
+                        temperature=temperature,
+                    )
+                elif self.provider == "openai":
+                    parsed, in_tok, out_tok = self._call_openai(
+                        model=model,
+                        system_instruction=system_instruction,
+                        user_prompt=user_prompt,
+                        response_schema=response_schema,
+                        temperature=temperature,
+                        strict_parse=True,
+                    )
+                elif self.provider == "openai_compatible":
+                    parsed, in_tok, out_tok = self._call_openai(
+                        model=model,
+                        system_instruction=system_instruction,
+                        user_prompt=user_prompt,
+                        response_schema=response_schema,
+                        temperature=temperature,
+                        strict_parse=False,
+                    )
+                else:
+                    parsed, in_tok, out_tok = self._call_anthropic(
+                        model=model,
+                        system_instruction=system_instruction,
+                        user_prompt=user_prompt,
+                        response_schema=response_schema,
+                        temperature=temperature,
+                    )
+
                 elapsed = round(time.perf_counter() - start_ts, 4)
                 return LLMCallResult(
                     parsed=parsed,
@@ -246,17 +396,11 @@ class GeminiStructuredClient:
             except Exception as exc:
                 last_exc = exc
                 err_lower = str(exc).lower()
-                # 일부 프리뷰/경량 모델이 특정 thinking_level을 지원하지 않을 경우 thinking_config 제외 후 1회 재시도
-                if (
-                    not thinking_stripped
-                    and "thinking_config" in config_kwargs
-                    and "thinking" in err_lower
-                ):
-                    thinking_stripped = True
-                    config_kwargs.pop("thinking_config", None)
-                    gen_config = types.GenerateContentConfig(**config_kwargs)
-                    continue
-                is_timeout = isinstance(exc, TimeoutError) or "timed out" in err_lower or "timeout" in err_lower
+                is_timeout = (
+                    isinstance(exc, TimeoutError)
+                    or "timed out" in err_lower
+                    or "timeout" in err_lower
+                )
                 if is_timeout:
                     if timeout_retries < 1:
                         timeout_retries += 1
@@ -264,14 +408,231 @@ class GeminiStructuredClient:
                         continue
                     raise TimeoutError(
                         f"모델 '{model}' 응답이 60초를 초과했습니다. "
-                        f"사이드바에서 'gemini-3.5-flash-lite' 모델을 선택하거나 Thinking Level을 낮춰 다시 시도해 주세요."
+                        f"사이드바에서 더 빠른 경량 모델을 선택하거나 다시 시도해 주세요."
                     ) from exc
                 if attempt < len(backoff_delays) and is_transient_error(exc):
                     time.sleep(backoff_delays[attempt])
                     continue
                 raise
 
-        raise RuntimeError(f"Gemini API 호출 실패: {last_exc}")
+        raise RuntimeError(f"LLM API 호출 실패({self.provider}/{model}): {last_exc}")
+
+    # ------------------------------------------------------------------
+    # Provider별 구조화 호출 구현
+    # ------------------------------------------------------------------
+    def _call_gemini(
+        self,
+        *,
+        model: str,
+        thinking_level: ThinkingLevel,
+        system_instruction: str,
+        user_prompt: str,
+        response_schema: type[T],
+        temperature: float,
+    ) -> tuple[T, int, int]:
+        from google.genai import types  # type: ignore
+
+        thinking_cfg = _build_gemini_thinking_config(types, model, thinking_level)
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "response_mime_type": "application/json",
+            "response_schema": response_schema,
+            "temperature": temperature,
+        }
+        if thinking_cfg is not None:
+            config_kwargs["thinking_config"] = thinking_cfg
+
+        try:
+            response = self._client.models.generate_content(
+                model=model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            if "thinking_config" in config_kwargs and "thinking" in str(exc).lower():
+                config_kwargs.pop("thinking_config", None)
+                response = self._client.models.generate_content(
+                    model=model,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+            else:
+                raise
+
+        parsed = self._parse_gemini_response(response, response_schema)
+        usage = getattr(response, "usage_metadata", None)
+        in_tok = int(
+            getattr(usage, "prompt_token_count", 0)
+            or estimate_tokens(system_instruction + user_prompt)
+        )
+        out_tok = int(
+            getattr(usage, "candidates_token_count", 0)
+            or estimate_tokens(parsed.model_dump_json())
+        )
+        return parsed, in_tok, out_tok
+
+    def _call_openai(
+        self,
+        *,
+        model: str,
+        system_instruction: str,
+        user_prompt: str,
+        response_schema: type[T],
+        temperature: float,
+        strict_parse: bool,
+    ) -> tuple[T, int, int]:
+        is_reasoning_model = any(
+            model.lower().startswith(prefix) for prefix in ("o1", "o3", "o4")
+        )
+        messages = [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        # 1) OpenAI 네이티브 Pydantic Structured Output 우선 시도
+        if strict_parse:
+            try:
+                parse_kwargs: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "response_format": response_schema,
+                }
+                if not is_reasoning_model:
+                    parse_kwargs["temperature"] = temperature
+                completion = self._client.chat.completions.parse(**parse_kwargs)
+                parsed_obj = completion.choices[0].message.parsed
+                if parsed_obj is not None:
+                    usage = getattr(completion, "usage", None)
+                    in_tok = int(
+                        getattr(usage, "prompt_tokens", 0)
+                        or estimate_tokens(system_instruction + user_prompt)
+                    )
+                    out_tok = int(
+                        getattr(usage, "completion_tokens", 0)
+                        or estimate_tokens(parsed_obj.model_dump_json())
+                    )
+                    return parsed_obj, in_tok, out_tok
+            except Exception as exc:
+                # 인증/권한/404/타임아웃 오류는 폴백하지 않고 즉시 상위로 전달
+                err_lower = str(exc).lower()
+                if any(
+                    kw in err_lower
+                    for kw in (
+                        "401",
+                        "403",
+                        "404",
+                        "429",
+                        "timeout",
+                        "timed out",
+                        "api key",
+                        "authentication",
+                    )
+                ):
+                    raise
+
+        # 2) OpenAI 호환 API / 폴백: JSON 모드 + 스키마 지시 + Pydantic 검증
+        schema_json = json.dumps(
+            response_schema.model_json_schema(), ensure_ascii=False
+        )
+        json_messages = [
+            {"role": "system", "content": system_instruction},
+            {
+                "role": "user",
+                "content": (
+                    f"{user_prompt}\n\n"
+                    f"[엄격한 JSON 스키마 규격]\n"
+                    f"반드시 아래 JSON Schema에 정확히 일치하는 단일 JSON 객체만 출력하라:\n"
+                    f"{schema_json}"
+                ),
+            },
+        ]
+        create_kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": json_messages,
+            "response_format": {"type": "json_object"},
+        }
+        if not is_reasoning_model:
+            create_kwargs["temperature"] = temperature
+
+        try:
+            completion = self._client.chat.completions.create(**create_kwargs)
+        except Exception as exc:
+            # 일부 호환 엔드포인트가 response_format=json_object 미지원 시 제거 후 1회 재시도
+            if "response_format" in str(exc).lower():
+                create_kwargs.pop("response_format", None)
+                completion = self._client.chat.completions.create(**create_kwargs)
+            else:
+                raise
+
+        content = completion.choices[0].message.content or ""
+        parsed_obj = response_schema.model_validate_json(
+            extract_json_object_text(content)
+        )
+        usage = getattr(completion, "usage", None)
+        in_tok = int(
+            getattr(usage, "prompt_tokens", 0)
+            or estimate_tokens(system_instruction + user_prompt)
+        )
+        out_tok = int(
+            getattr(usage, "completion_tokens", 0)
+            or estimate_tokens(parsed_obj.model_dump_json())
+        )
+        return parsed_obj, in_tok, out_tok
+
+    def _call_anthropic(
+        self,
+        *,
+        model: str,
+        system_instruction: str,
+        user_prompt: str,
+        response_schema: type[T],
+        temperature: float,
+    ) -> tuple[T, int, int]:
+        """Anthropic Claude: Forced Tool Use로 Pydantic Structured Output을 100% 보장한다."""
+        tool_name = "emit_structured_output"
+        response = self._client.messages.create(
+            model=model,
+            max_tokens=8192,
+            temperature=temperature,
+            system=system_instruction,
+            messages=[{"role": "user", "content": user_prompt}],
+            tools=[
+                {
+                    "name": tool_name,
+                    "description": f"{response_schema.__name__} 스키마에 맞는 구조화 결과를 반환한다.",
+                    "input_schema": response_schema.model_json_schema(),
+                }
+            ],
+            tool_choice={"type": "tool", "name": tool_name},
+        )
+
+        parsed_obj: T | None = None
+        for block in getattr(response, "content", []):
+            if getattr(block, "type", "") == "tool_use" and getattr(block, "name", "") == tool_name:
+                parsed_obj = response_schema.model_validate(getattr(block, "input", {}))
+                break
+
+        if parsed_obj is None:
+            # 텍스트 블록 폴백 파싱
+            text_parts = [
+                getattr(block, "text", "")
+                for block in getattr(response, "content", [])
+                if getattr(block, "type", "") == "text"
+            ]
+            parsed_obj = response_schema.model_validate_json(
+                extract_json_object_text("\n".join(text_parts))
+            )
+
+        usage = getattr(response, "usage", None)
+        in_tok = int(
+            getattr(usage, "input_tokens", 0)
+            or estimate_tokens(system_instruction + user_prompt)
+        )
+        out_tok = int(
+            getattr(usage, "output_tokens", 0)
+            or estimate_tokens(parsed_obj.model_dump_json())
+        )
+        return parsed_obj, in_tok, out_tok
 
     async def generate_structured_async(
         self,
@@ -297,8 +658,8 @@ class GeminiStructuredClient:
         )
 
     @staticmethod
-    def _parse_response(response: Any, response_schema: type[T]) -> T:
-        """SDK 응답에서 Pydantic 모델을 추출·검증한다."""
+    def _parse_gemini_response(response: Any, response_schema: type[T]) -> T:
+        """Gemini SDK 응답에서 Pydantic 모델을 추출·검증한다."""
         parsed_attr = getattr(response, "parsed", None)
         if isinstance(parsed_attr, response_schema):
             return parsed_attr
@@ -306,12 +667,7 @@ class GeminiStructuredClient:
             return response_schema.model_validate(parsed_attr)
 
         raw_text = (getattr(response, "text", None) or "").strip()
-        if not raw_text:
-            raise ValueError("Gemini API로부터 빈 JSON 응답을 수신했습니다.")
-        # 코드 펜스가 섞여 있을 경우 방어적으로 제거
-        if raw_text.startswith("```"):
-            raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL)
-        return response_schema.model_validate_json(raw_text)
+        return response_schema.model_validate_json(extract_json_object_text(raw_text))
 
     # ------------------------------------------------------------------
     # Mock 테스트 모드: 실제 업로드 문서에 근거한 결정론적 구조화 출력 생성
@@ -323,7 +679,7 @@ class GeminiStructuredClient:
         user_prompt: str,
         mock_context: dict[str, Any],
     ) -> T:
-        time.sleep(0.05)  # UI 진행 표시를 자연스럽게 관찰할 수 있는 최소 지연
+        time.sleep(0.05)
         if response_schema is SectionConceptResult:
             return self._mock_section_concepts(mock_context)  # type: ignore[return-value]
         if response_schema is StudyGuideDraft:
@@ -413,7 +769,6 @@ class GeminiStructuredClient:
         section_concepts: list[dict[str, Any]] = ctx.get("section_concepts", [])
         pages: list[dict[str, Any]] = ctx.get("pages", [])
 
-        # 단원별 요약 구성
         section_summaries: list[SectionSummary] = []
         glossary: list[GlossaryItem] = []
         misconceptions: list[MisconceptionItem] = []
@@ -470,6 +825,7 @@ class GeminiStructuredClient:
             section_summaries.append(
                 SectionSummary(
                     section_title=lecture_title,
+                    summary_paragraph=f"'{lecture_title}' 강의 자료의 핵심 흐름과 개념을 요약 정리한다 {fcit.format_tag()}.",
                     bullet_points=[f"{lecture_title}의 핵심 내용 요약 {fcit.format_tag()}"],
                     citations=[fcit],
                 )
@@ -495,12 +851,9 @@ class GeminiStructuredClient:
                 )
             )
 
-        # 객관식 문항 풀 생성 (실제 페이지 문장과 용어에 근거)
         difficulties: list[str] = ["하", "중", "상"]
         mcqs: list[MCQItem] = []
 
-        # 라운드 0(초안)에서는 Mock 모드 Evaluator-Optimizer 루프 시연을 위해 의도적으로
-        # 마지막 문항 정답 편향을 약간 만들고, 라운드 1(개선)에서 균형 분포 및 해설을 완벽 보강한다.
         for q_idx in range(num_questions):
             sec = section_summaries[q_idx % len(section_summaries)]
             term_item = glossary[q_idx % len(glossary)]
@@ -509,14 +862,11 @@ class GeminiStructuredClient:
             ] or ["보조 개념 A", "비교 개념 B", "예외 개념 C", "대조 개념 D"]
             cit = term_item.citation
             bullet = sec.bullet_points[q_idx % len(sec.bullet_points)]
-            # 출처 태그를 제거한 순수 근거 문장
             clean_fact = re.sub(r"\[[^\]]+,\s*p\.\d+\]", "", bullet).strip().rstrip(".")
 
             if round_num == 0 and num_questions >= 4:
-                # 1라운드 초안: 의도적 편향(1번 과다)으로 Verifier가 잡아내도록 구성
                 target_ans = 1 if q_idx < max(3, int(num_questions * 0.7)) else ((q_idx % num_choices) + 1)
             else:
-                # 개선 라운드: 1~num_choices 균등 분포
                 target_ans = (q_idx % num_choices) + 1
 
             correct_statement = f"{clean_fact}에 관한 설명으로 강의 자료의 원리와 일치한다."
@@ -564,7 +914,7 @@ class GeminiStructuredClient:
             )
 
         overview = (
-            f"'{lecture_title}' 강의 자료는 총 {len(section_summaries)}개 핵심 단원으로 구성되어 있으며, "
+            f"'{lecture_title}' 강의 자료는 총 {len(section_summaries)}개 핵심 주제로 구성되어 있으며, "
             f"{', '.join(s.section_title for s in section_summaries[:4])}의 핵심 원리와 시험 대비 포인트를 다룬다."
         )
 
@@ -634,3 +984,7 @@ class GeminiStructuredClient:
             answer_distribution_ok=dist_ok,
             schema_valid=schema_valid,
         )
+
+
+# 하위 호환성 별칭
+GeminiStructuredClient = MultiProviderStructuredClient

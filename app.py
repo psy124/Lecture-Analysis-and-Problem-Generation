@@ -10,15 +10,22 @@ from typing import Any
 import streamlit as st
 
 from src.config import (
-    AVAILABLE_GEMINI_MODELS,
+    OPENAI_COMPATIBLE_PRESETS,
+    PROVIDER_DEFAULT_ROUTES,
+    PROVIDER_ENV_KEYS,
+    PROVIDER_LABELS,
+    PROVIDER_MODELS,
     THINKING_LEVELS,
     PipelineConfig,
+    ProviderName,
+    detect_provider_from_api_key,
     ensure_workspace_dirs,
     get_env_api_key,
+    get_env_base_url,
 )
 from src.exporter import CHOICE_SYMBOLS
 from src.harness import save_uploaded_input
-from src.llm_client import fetch_available_gemini_models
+from src.llm_client import fetch_available_models
 from src.schemas import StudyGuideDraft
 from src.workflow import StudyGuideWorkflowRunner
 
@@ -68,7 +75,9 @@ def _init_session_state() -> None:
         "last_result": None,
         "user_answers": {},
         "graded": False,
-        "available_models": list(AVAILABLE_GEMINI_MODELS),
+        "available_models_by_provider": {
+            prov: list(models) for prov, models in PROVIDER_MODELS.items()
+        },
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -76,35 +85,84 @@ def _init_session_state() -> None:
 
 
 def _render_sidebar() -> tuple[PipelineConfig, str]:
-    """좌측 사이드바: 실행 모드, API 키, 출제 옵션, 모델 라우팅."""
+    """좌측 사이드바: 실행 모드, AI 제공사 선택 및 API 키, 출제 옵션, 모델 라우팅."""
     with st.sidebar:
         st.header("실행 설정")
 
         # 1) 실행 모드 토글
         mode_choice = st.radio(
             "실행 모드",
-            options=["Mock 테스트 모드", "실제 Gemini API 모드"],
+            options=["Mock 테스트 모드", "실제 AI API 모드"],
             index=0,
             help="Mock 테스트 모드는 API 키 없이 전체 LangGraph 파이프라인과 UI를 즉시 검증합니다.",
         )
         mock_mode = mode_choice == "Mock 테스트 모드"
 
-        # 2) API 키 입력 (.env 자동 로드 + 마스킹 입력, 세션 메모리 전용)
-        env_key = get_env_api_key()
-        st.subheader("Gemini API 인증")
+        # 2) AI 제공사 선택 및 API 키 입력 (.env 자동 로드 + 마스킹 입력, 세션 메모리 전용)
+        st.subheader("AI 제공사 & API 키")
+        provider_keys: list[ProviderName] = [
+            "gemini",
+            "openai",
+            "anthropic",
+            "openai_compatible",
+        ]
+        provider: ProviderName = st.selectbox(
+            "AI 제공사 (Provider)",
+            options=provider_keys,
+            index=0,
+            format_func=lambda p: PROVIDER_LABELS[p],
+            disabled=mock_mode,
+        )
+
+        env_var_name = PROVIDER_ENV_KEYS[provider]
+        env_key = get_env_api_key(provider)
+        base_url = ""
+        preset_default_model = ""
+
+        if provider == "openai_compatible":
+            preset_name = st.selectbox(
+                "호환 서비스 프리셋",
+                options=list(OPENAI_COMPATIBLE_PRESETS.keys()),
+                index=0,
+                disabled=mock_mode,
+            )
+            preset_url, preset_default_model = OPENAI_COMPATIBLE_PRESETS[preset_name]
+            base_url = st.text_input(
+                "Base URL",
+                value=preset_url or get_env_base_url(),
+                placeholder="https://openrouter.ai/api/v1",
+                disabled=mock_mode,
+            ).strip()
+
+        placeholder_map: dict[ProviderName, str] = {
+            "gemini": "AIza... (세션 메모리에만 유지)",
+            "openai": "sk-... (세션 메모리에만 유지)",
+            "anthropic": "sk-ant-... (세션 메모리에만 유지)",
+            "openai_compatible": "API 키 입력 (로컬 Ollama는 비워둬도 됨)",
+        }
         if env_key:
-            st.caption("`.env`에서 `GEMINI_API_KEY`가 자동 감지되었습니다.")
-        else:
-            st.caption("`.env`에 키가 없으면 아래에 직접 입력하거나 Mock 모드를 사용하세요.")
+            st.caption(f"`.env`에서 `{env_var_name}`가 자동 감지되었습니다.")
+        elif not mock_mode:
+            st.caption(f"사용 중인 {PROVIDER_LABELS[provider]} API 키를 아래에 입력하세요.")
 
         ui_api_key = st.text_input(
-            "GEMINI_API_KEY (선택/덮어쓰기)",
+            f"{env_var_name} (세션 메모리 전용)",
             type="password",
             key="api_key_input",
-            placeholder="AIza... (세션 메모리에만 유지)",
-            help="입력된 키는 메모리(session_state)에만 유지되며 로그나 체크포인트에 절대 저장되지 않습니다.",
+            placeholder=placeholder_map[provider],
+            disabled=mock_mode,
+            help="입력된 키는 메모리(session_state)에만 유지되며 로그나 파일에 절대 저장되지 않습니다.",
         )
         effective_api_key = ui_api_key.strip() or env_key
+
+        # API 키 접두사 기반 오선택 안내
+        if not mock_mode and effective_api_key:
+            detected = detect_provider_from_api_key(effective_api_key)
+            if detected and detected != provider:
+                st.warning(
+                    f"입력하신 키 형식이 **{PROVIDER_LABELS[detected]}** 키로 보입니다. "
+                    f"위 제공사 선택을 `{PROVIDER_LABELS[detected]}`로 맞춰 주세요."
+                )
 
         st.divider()
 
@@ -127,72 +185,104 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
 
         st.divider()
 
-        # 4) 모델 라우팅 & Thinking Level 설정
-        st.subheader("모델 라우팅 & Thinking Level")
-        with st.expander("단계별 Gemini 모델 / Thinking 설정", expanded=False):
-            if not mock_mode and effective_api_key:
+        # 4) 모델 라우팅 설정
+        st.subheader("모델 라우팅 설정")
+        with st.expander("단계별 모델 / Thinking 설정", expanded=False):
+            can_fetch = (not mock_mode) and (
+                bool(effective_api_key)
+                or (
+                    provider == "openai_compatible"
+                    and ("localhost" in base_url or "127.0.0.1" in base_url)
+                )
+            )
+            if can_fetch:
                 if st.button("내 API 키의 사용 가능 모델 불러오기", use_container_width=True):
                     try:
-                        live_models = fetch_available_gemini_models(effective_api_key)
+                        live_models = fetch_available_models(
+                            provider=provider,
+                            api_key=effective_api_key,
+                            base_url=base_url,
+                        )
                         if live_models:
-                            st.session_state["available_models"] = live_models
+                            st.session_state["available_models_by_provider"][provider] = live_models
                             st.success(f"사용 가능한 모델 {len(live_models)}개를 불러왔습니다.")
                         else:
                             st.warning("조회된 모델이 없어 기본 프리셋을 유지합니다.")
                     except Exception as exc:
                         st.error(f"모델 목록 조회 실패: {exc}")
 
-            model_options: list[str] = st.session_state.get(
-                "available_models", list(AVAILABLE_GEMINI_MODELS)
+            model_options: list[str] = list(
+                st.session_state["available_models_by_provider"].get(
+                    provider, PROVIDER_MODELS[provider]
+                )
             )
+            if preset_default_model and preset_default_model not in model_options:
+                model_options.insert(0, preset_default_model)
 
-            def _pick_default(preferred: list[str], fallback_idx: int) -> int:
-                for cand in preferred:
-                    if cand in model_options:
-                        return model_options.index(cand)
+            def_light, def_std, def_ver = PROVIDER_DEFAULT_ROUTES[provider]
+            if preset_default_model:
+                def_light = def_std = def_ver = preset_default_model
+
+            def _pick_default(preferred: str, fallback_idx: int) -> int:
+                if preferred in model_options:
+                    return model_options.index(preferred)
                 return min(fallback_idx, len(model_options) - 1)
+
+            custom_model = ""
+            if provider == "openai_compatible":
+                custom_model = st.text_input(
+                    "직접 모델명 입력 (선택 — 입력 시 전 단계 적용)",
+                    value="",
+                    placeholder="예: deepseek-chat, openai/gpt-4.1-mini",
+                ).strip()
 
             light_model = st.selectbox(
                 "경량 모델 (단원 추출/요약)",
                 options=model_options,
-                index=_pick_default(
-                    ["gemini-3.5-flash-lite", "gemini-flash-latest"], 0
-                ),
+                index=_pick_default(def_light, 0),
+                key=f"light_model_{provider}",
             )
-            light_thinking = st.selectbox(
-                "경량 Thinking Level",
-                options=THINKING_LEVELS,
-                index=THINKING_LEVELS.index("low"),
-            )
-
             standard_model = st.selectbox(
-                "일반 모델 (통합/객관식 출제)",
+                "일반 모델 (요약 통합/객관식 출제)",
                 options=model_options,
-                index=_pick_default(
-                    ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"], 0
-                ),
+                index=_pick_default(def_std, 0),
+                key=f"std_model_{provider}",
             )
-            standard_thinking = st.selectbox(
-                "일반 Thinking Level",
-                options=THINKING_LEVELS,
-                index=THINKING_LEVELS.index("medium"),
-            )
-
             verifier_model = st.selectbox(
                 "검증 모델 (독립 Verifier)",
                 options=model_options,
-                index=_pick_default(
-                    ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-3.8-flash"], 0
-                ),
+                index=_pick_default(def_ver, 0),
+                key=f"ver_model_{provider}",
             )
-            verifier_thinking = st.selectbox(
-                "검증 Thinking Level",
-                options=THINKING_LEVELS,
-                index=THINKING_LEVELS.index("high"),
-            )
+
+            if custom_model:
+                light_model = standard_model = verifier_model = custom_model
+
+            if provider == "gemini":
+                light_thinking = st.selectbox(
+                    "경량 Thinking Level (Gemini)",
+                    options=THINKING_LEVELS,
+                    index=THINKING_LEVELS.index("low"),
+                )
+                standard_thinking = st.selectbox(
+                    "일반 Thinking Level (Gemini)",
+                    options=THINKING_LEVELS,
+                    index=THINKING_LEVELS.index("medium"),
+                )
+                verifier_thinking = st.selectbox(
+                    "검증 Thinking Level (Gemini)",
+                    options=THINKING_LEVELS,
+                    index=THINKING_LEVELS.index("high"),
+                )
+            else:
+                light_thinking = "low"
+                standard_thinking = "medium"
+                verifier_thinking = "high"
 
     config = PipelineConfig(
         mock_mode=mock_mode,
+        provider=provider,
+        base_url=base_url,
         num_questions=int(num_questions),
         num_choices=int(num_choices),
         light_model=light_model,
@@ -496,7 +586,7 @@ def main() -> None:
     st.title("전공 강의 요점정리 & 객관식 예상문제 생성기")
     st.caption(
         "LangGraph 결정론적 Workflow · Long Context / Hybrid RAG(KURE-v1 + BM25 + RRF) 자동 분기 · "
-        "Google Gemini Structured Output · Bounded Evaluator-Optimizer"
+        "Multi-Provider LLM (Gemini / OpenAI / Claude / OpenAI 호환) · Bounded Evaluator-Optimizer"
     )
 
     # 입력 영역
@@ -527,10 +617,16 @@ def main() -> None:
 
     # 신규 실행
     if run_clicked:
-        if not config.mock_mode and not effective_api_key:
+        is_local_compat = config.provider == "openai_compatible" and (
+            "localhost" in config.base_url or "127.0.0.1" in config.base_url
+        )
+        if not config.mock_mode and config.provider == "openai_compatible" and not config.base_url:
+            st.error("OpenAI 호환 API 모드에서는 좌측 사이드바에서 Base URL을 입력해 주세요.")
+        elif not config.mock_mode and not effective_api_key and not is_local_compat:
+            env_name = PROVIDER_ENV_KEYS[config.provider]
             st.error(
-                "실제 Gemini API 모드에서는 `.env`의 `GEMINI_API_KEY` 또는 좌측 사이드바 키 입력이 필요합니다. "
-                "API 키 없이 테스트하려면 좌측에서 `Mock 테스트 모드`를 선택하세요."
+                f"실제 AI API 모드({PROVIDER_LABELS[config.provider]})에서는 `.env`의 `{env_name}` "
+                f"또는 좌측 사이드바 API 키 입력이 필요합니다. API 키 없이 체험하려면 `Mock 테스트 모드`를 선택하세요."
             )
         elif not uploaded_files and not use_sample_in_mock:
             st.warning("최소 1개 이상의 강의 자료 파일(.pdf, .txt, .md)을 업로드하세요.")

@@ -1,4 +1,4 @@
-"""애플리케이션 전역 설정, 모델 라우팅, 예산 가드레일 및 경로 상수 관리."""
+"""애플리케이션 전역 설정, 멀티 제공사(Gemini/OpenAI/Claude/OpenAI 호환) 모델 라우팅 및 예산 가드레일."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 ThinkingLevel = Literal["minimal", "low", "medium", "high"]
+ProviderName = Literal["gemini", "openai", "anthropic", "openai_compatible"]
 
 # 프로젝트 루트 및 워크스페이스 디렉터리
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -22,7 +23,30 @@ OUTPUTS_DIR: Path = WORKSPACE_ROOT / "outputs"
 CHECKPOINTS_DIR: Path = WORKSPACE_ROOT / "checkpoints"
 LOGS_DIR: Path = WORKSPACE_ROOT / "logs"
 
-# 지원하는 Gemini 모델 프리셋 (2026년 최신 Gemini API 모델 기준)
+PROVIDER_LABELS: dict[ProviderName, str] = {
+    "gemini": "Google Gemini",
+    "openai": "OpenAI (GPT)",
+    "anthropic": "Anthropic (Claude)",
+    "openai_compatible": "OpenAI 호환 API (OpenRouter / DeepSeek / Groq / Ollama)",
+}
+
+PROVIDER_ENV_KEYS: dict[ProviderName, str] = {
+    "gemini": "GEMINI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai_compatible": "OPENAI_COMPATIBLE_API_KEY",
+}
+
+OPENAI_COMPATIBLE_PRESETS: dict[str, tuple[str, str]] = {
+    "OpenRouter": ("https://openrouter.ai/api/v1", "openai/gpt-4.1-mini"),
+    "DeepSeek": ("https://api.deepseek.com/v1", "deepseek-chat"),
+    "Groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "Upstage Solar": ("https://api.upstage.ai/v1/solar", "solar-pro2"),
+    "Ollama (로컬)": ("http://localhost:11434/v1", "qwen2.5:14b"),
+    "직접 입력": ("", ""),
+}
+
+# 제공사별 지원 모델 프리셋
 AVAILABLE_GEMINI_MODELS: list[str] = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
@@ -31,9 +55,45 @@ AVAILABLE_GEMINI_MODELS: list[str] = [
     "gemini-pro-latest",
 ]
 
+PROVIDER_MODELS: dict[ProviderName, list[str]] = {
+    "gemini": list(AVAILABLE_GEMINI_MODELS),
+    "openai": [
+        "gpt-4.1-mini",
+        "gpt-4.1",
+        "gpt-4o-mini",
+        "gpt-4o",
+        "o4-mini",
+    ],
+    "anthropic": [
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5-20250929",
+        "claude-3-7-sonnet-latest",
+        "claude-3-5-haiku-latest",
+    ],
+    "openai_compatible": [
+        "openai/gpt-4.1-mini",
+        "deepseek-chat",
+        "llama-3.3-70b-versatile",
+        "solar-pro2",
+        "qwen2.5:14b",
+    ],
+}
+
+# 제공사별 기본 (경량, 일반, 검증) 모델 라우팅
+PROVIDER_DEFAULT_ROUTES: dict[ProviderName, tuple[str, str, str]] = {
+    "gemini": ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"),
+    "openai": ("gpt-4.1-mini", "gpt-4.1-mini", "gpt-4.1"),
+    "anthropic": (
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5-20250929",
+        "claude-sonnet-4-5-20250929",
+    ),
+    "openai_compatible": ("openai/gpt-4.1-mini", "openai/gpt-4.1-mini", "openai/gpt-4.1-mini"),
+}
+
 THINKING_LEVELS: list[ThinkingLevel] = ["minimal", "low", "medium", "high"]
 
-# 레거시 Gemini 2.5 계열 호환용 Thinking Budget 매핑 (Gemini 3+/latest 계열은 thinking_level 직접 사용)
+# 레거시 Gemini 2.5 계열 호환용 Thinking Budget 매핑
 THINKING_LEVEL_TO_BUDGET: dict[ThinkingLevel, int] = {
     "minimal": 0,
     "low": 1024,
@@ -43,21 +103,68 @@ THINKING_LEVEL_TO_BUDGET: dict[ThinkingLevel, int] = {
 
 # 모델별 100만 토큰당 예상 단가 (USD: input, output)
 MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    # Gemini
     "gemini-3.5-flash-lite": (0.30, 2.50),
     "gemini-3.8-flash": (0.75, 3.75),
     "gemini-3.1-pro-preview": (2.00, 12.00),
     "gemini-flash-latest": (0.75, 3.75),
     "gemini-pro-latest": (2.00, 12.00),
+    # OpenAI
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "o4-mini": (1.10, 4.40),
+    # Anthropic Claude
+    "claude-haiku-4-5-20251001": (1.00, 5.00),
+    "claude-sonnet-4-5-20250929": (3.00, 15.00),
+    "claude-3-7-sonnet-latest": (3.00, 15.00),
+    "claude-3-5-haiku-latest": (0.80, 4.00),
+    # OpenAI-Compatible / Local
+    "deepseek-chat": (0.27, 1.10),
+    "llama-3.3-70b-versatile": (0.59, 0.79),
+    "qwen2.5:14b": (0.00, 0.00),
     "mock-gemini": (0.00, 0.00),
 }
 
+_PLACEHOLDER_KEYS = {
+    "",
+    "your_gemini_api_key_here",
+    "your_openai_api_key_here",
+    "your_anthropic_api_key_here",
+    "your_api_key_here",
+    "YOUR_API_KEY",
+}
 
-def get_env_api_key() -> str:
-    """환경변수(.env 포함)에서 GEMINI_API_KEY를 안전하게 조회한다."""
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if key in ("", "your_gemini_api_key_here", "YOUR_API_KEY"):
+
+def get_env_api_key(provider: ProviderName = "gemini") -> str:
+    """환경변수(.env 포함)에서 해당 제공사의 API 키를 안전하게 조회한다."""
+    env_var = PROVIDER_ENV_KEYS.get(provider, "GEMINI_API_KEY")
+    key = os.getenv(env_var, "").strip()
+    if key in _PLACEHOLDER_KEYS:
         return ""
     return key
+
+
+def get_env_base_url() -> str:
+    """OpenAI 호환 API용 기본 Base URL을 환경변수에서 조회한다."""
+    return os.getenv("OPENAI_COMPATIBLE_BASE_URL", "").strip()
+
+
+def detect_provider_from_api_key(api_key: str) -> ProviderName | None:
+    """API 키 접두사를 분석해 제공사를 추정한다 (UI 안내 및 자동 감지용)."""
+    clean = (api_key or "").strip()
+    if not clean:
+        return None
+    if clean.startswith("AIza"):
+        return "gemini"
+    if clean.startswith("sk-ant-"):
+        return "anthropic"
+    if clean.startswith("sk-or-") or clean.startswith("gsk_"):
+        return "openai_compatible"
+    if clean.startswith("sk-"):
+        return "openai"
+    return None
 
 
 def ensure_workspace_dirs() -> None:
@@ -87,14 +194,16 @@ class ModelRoute:
 class PipelineConfig:
     """파이프라인 전체 실행 설정 및 가드레일 파라미터."""
 
-    # 실행 모드
+    # 실행 모드 및 AI 제공사
     mock_mode: bool = True
+    provider: ProviderName = "gemini"
+    base_url: str = field(default_factory=get_env_base_url)
 
     # 출제 옵션
     num_questions: int = 10
     num_choices: int = 4
 
-    # 작업별 모델 라우팅 (신규 Gemini API 키 호환성 및 응답 속도 최적화)
+    # 작업별 모델 라우팅
     light_model: str = field(
         default_factory=lambda: os.getenv("GEMINI_LIGHT_MODEL", "gemini-3.5-flash-lite")
     )
@@ -122,7 +231,7 @@ class PipelineConfig:
     rrf_k: int = 60
     rag_top_k_per_section: int = 4
 
-    # Bounded Evaluator-Optimizer & 예산 가드레일
+    # Bounded Evaluator-Optimizer & 예산 가드레일 (프로그램 내부 기본 적용)
     max_rounds: int = 3
     recursion_limit: int = 20
     max_tokens: int = 120_000
