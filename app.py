@@ -169,7 +169,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
                 "일반 모델 (통합/객관식 출제)",
                 options=model_options,
                 index=_pick_default(
-                    ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash-lite"], 1
+                    ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"], 0
                 ),
             )
             standard_thinking = st.selectbox(
@@ -182,13 +182,13 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
                 "검증 모델 (독립 Verifier)",
                 options=model_options,
                 index=_pick_default(
-                    ["gemini-3.1-pro-preview", "gemini-pro-latest", "gemini-3.8-flash"], 2
+                    ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"], 1
                 ),
             )
             verifier_thinking = st.selectbox(
                 "검증 Thinking Level",
                 options=THINKING_LEVELS,
-                index=THINKING_LEVELS.index("high"),
+                index=THINKING_LEVELS.index("medium"),
             )
 
         st.divider()

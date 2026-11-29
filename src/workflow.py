@@ -428,7 +428,13 @@ class StudyGuideWorkflowRunner:
         # Node 2: extract_key_concepts (asyncio.gather Sectioning 병렬 처리)
         # --------------------------------------------------------------
         def extract_key_concepts(state: WorkflowState) -> WorkflowState:
-            self._emit_progress(node="extract_key_concepts", phase="start", state=state)
+            route = config.get_route("extract")
+            self._emit_progress(
+                node="extract_key_concepts",
+                phase="start",
+                state=state,
+                detail=f"(model={route.model_name}, thinking={route.thinking_level})",
+            )
             t0 = time.perf_counter()
             tracker = _budget_from_state(state)
             exceeded, reason = tracker.check_exceeded()
@@ -446,7 +452,6 @@ class StudyGuideWorkflowRunner:
             for pg in pages:
                 grouped_pages[pg.get("section", "본문")].append(pg)
 
-            route = config.get_route("extract")
             section_evidence = state.get("section_evidence", {})
 
             async def _extract_all_sections() -> list[tuple[str, Any]]:
@@ -537,7 +542,13 @@ class StudyGuideWorkflowRunner:
         # Node 3: draft_summary_and_mcqs
         # --------------------------------------------------------------
         def draft_summary_and_mcqs(state: WorkflowState) -> WorkflowState:
-            self._emit_progress(node="draft_summary_and_mcqs", phase="start", state=state)
+            route = config.get_route("draft")
+            self._emit_progress(
+                node="draft_summary_and_mcqs",
+                phase="start",
+                state=state,
+                detail=f"(model={route.model_name}, thinking={route.thinking_level})",
+            )
             t0 = time.perf_counter()
             tracker = _budget_from_state(state)
             exceeded, reason = tracker.check_exceeded()
@@ -551,7 +562,6 @@ class StudyGuideWorkflowRunner:
                     detail=f"예산 초과로 폴백 초안 반환({reason})",
                 )
 
-            route = config.get_route("draft")
             concepts_json = json.dumps(
                 state.get("section_concepts", []), ensure_ascii=False, indent=2
             )
@@ -616,7 +626,13 @@ class StudyGuideWorkflowRunner:
         # Node 4: evaluate_quality (독립 Verifier 루브릭 검증)
         # --------------------------------------------------------------
         def evaluate_quality(state: WorkflowState) -> WorkflowState:
-            self._emit_progress(node="evaluate_quality", phase="start", state=state)
+            route = config.get_route("verify")
+            self._emit_progress(
+                node="evaluate_quality",
+                phase="start",
+                state=state,
+                detail=f"(model={route.model_name}, thinking={route.thinking_level})",
+            )
             t0 = time.perf_counter()
             tracker = _budget_from_state(state)
 

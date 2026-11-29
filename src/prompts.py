@@ -5,12 +5,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from src.schemas import (
-    EvaluationReport,
-    SectionConceptResult,
-    StudyGuideDraft,
-)
-
 # Defense in Depth: 외부 강의 자료를 신뢰할 수 없는 데이터(untrusted input)로 격리하는 공통 시스템 지시
 SECURITY_GUARDRAIL_CLAUSE = (
     "[보안 및 간접 프롬프트 주입 방어 원칙]\n"
@@ -42,9 +36,6 @@ def build_extract_concepts_prompt(
     section_context: str,
 ) -> tuple[str, str]:
     """단원별 핵심 개념 추출용 프롬프트 (6요소 + 상단 <context> + 하단 <instructions>/<input>)."""
-    schema_hint = json.dumps(
-        SectionConceptResult.model_json_schema(), ensure_ascii=False, indent=2
-    )
     user_prompt = f"""<context>
 {section_context}
 </context>
@@ -90,8 +81,7 @@ def build_extract_concepts_prompt(
 }}
 
 [Output Format]
-반드시 아래 JSON 스키마를 엄격히 준수하는 순수 JSON 객체만 출력하라:
-{schema_hint}
+반드시 API에 바인딩된 SectionConceptResult JSON 스키마(section_title, summary_points, key_concepts, potential_misconceptions, citations)를 엄격히 준수하는 순수 JSON 객체만 출력하라.
 </instructions>
 
 <input>
@@ -109,9 +99,6 @@ def build_draft_prompt(
     num_choices: int,
 ) -> tuple[str, str]:
     """요점정리 통합 및 100% 객관식 예상문제 초안 생성 프롬프트."""
-    schema_hint = json.dumps(
-        StudyGuideDraft.model_json_schema(), ensure_ascii=False, indent=2
-    )
     user_prompt = f"""<context>
 {full_context}
 
@@ -187,8 +174,7 @@ def build_draft_prompt(
 }}
 
 [Output Format]
-반드시 아래 JSON 스키마를 엄격히 준수하는 순수 JSON 객체만 출력하라:
-{schema_hint}
+반드시 API에 바인딩된 StudyGuideDraft JSON 스키마(overview, section_summaries, glossary, misconceptions, mcqs)를 엄격히 준수하는 순수 JSON 객체만 출력하라.
 </instructions>
 
 <input>
@@ -208,9 +194,6 @@ def build_verify_prompt(
     programmatic_checks: dict[str, Any],
 ) -> tuple[str, str]:
     """독립 Verifier 루브릭 검증 프롬프트 (4개 루브릭 기준 엄격 검증)."""
-    schema_hint = json.dumps(
-        EvaluationReport.model_json_schema(), ensure_ascii=False, indent=2
-    )
     draft_json = json.dumps(draft_dict, ensure_ascii=False, indent=2)
     checks_json = json.dumps(programmatic_checks, ensure_ascii=False, indent=2)
 
@@ -263,8 +246,7 @@ def build_verify_prompt(
 }}
 
 [Output Format]
-반드시 아래 JSON 스키마를 엄격히 준수하는 순수 JSON 객체만 출력하라:
-{schema_hint}
+반드시 API에 바인딩된 EvaluationReport JSON 스키마(passed, overall_score, scores, issues, feedback, answer_distribution_ok, schema_valid)를 엄격히 준수하는 순수 JSON 객체만 출력하라.
 </instructions>
 
 <input>
@@ -286,9 +268,6 @@ def build_improve_prompt(
     num_choices: int,
 ) -> tuple[str, str]:
     """Verifier 피드백을 반영해 초안을 정밀 개선하는 프롬프트."""
-    schema_hint = json.dumps(
-        StudyGuideDraft.model_json_schema(), ensure_ascii=False, indent=2
-    )
     prev_json = json.dumps(previous_draft, ensure_ascii=False, indent=2)
     eval_json = json.dumps(evaluation, ensure_ascii=False, indent=2)
 
@@ -318,8 +297,7 @@ Verifier가 지적한 모든 `issues`와 `feedback`을 100% 반영하여 완성�
 (출력 구조는 StudyGuideDraft JSON 스키마와 동일하며, 모든 피드백이 반영된 최종 JSON 전체를 반환한다.)
 
 [Output Format]
-반드시 아래 JSON 스키마를 엄격히 준수하는 순수 JSON 객체만 출력하라:
-{schema_hint}
+반드시 API에 바인딩된 StudyGuideDraft JSON 스키마(overview, section_summaries, glossary, misconceptions, mcqs)를 엄격히 준수하는 순수 JSON 객체만 출력하라.
 </instructions>
 
 <input>

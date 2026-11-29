@@ -158,8 +158,15 @@ class GeminiStructuredClient:
                     "실제 Gemini API 모드를 사용하려면 GEMINI_API_KEY(.env 또는 사이드바 입력)가 필요합니다."
                 )
             from google import genai  # type: ignore
+            from google.genai import types  # type: ignore
 
-            self._client = genai.Client(api_key=self._api_key)
+            # SDK 내부의 과도한 기본 재시도(attempts=5, max_delay=60s)와 무한 대기를 방지하고
+            # 본 클라이언트의 제어된 Timeout(90초) + Exponential Backoff(1s->2s->4s)만 적용한다.
+            http_opts = types.HttpOptions(
+                timeout=90_000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            )
+            self._client = genai.Client(api_key=self._api_key, http_options=http_opts)
 
     def generate_structured(
         self,

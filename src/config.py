@@ -94,21 +94,21 @@ class PipelineConfig:
     num_questions: int = 10
     num_choices: int = 4
 
-    # 작업별 모델 라우팅
+    # 작업별 모델 라우팅 (신규 Gemini API 키 호환성 및 응답 속도 최적화)
     light_model: str = field(
         default_factory=lambda: os.getenv("GEMINI_LIGHT_MODEL", "gemini-3.5-flash-lite")
     )
     light_thinking: ThinkingLevel = "low"
 
     standard_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_STANDARD_MODEL", "gemini-3.8-flash")
+        default_factory=lambda: os.getenv("GEMINI_STANDARD_MODEL", "gemini-3.5-flash-lite")
     )
     standard_thinking: ThinkingLevel = "medium"
 
     verifier_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_VERIFIER_MODEL", "gemini-3.1-pro-preview")
+        default_factory=lambda: os.getenv("GEMINI_VERIFIER_MODEL", "gemini-3.8-flash")
     )
-    verifier_thinking: ThinkingLevel = "high"
+    verifier_thinking: ThinkingLevel = "medium"
 
     # 컨텍스트 전략 및 Hybrid RAG 설정
     long_context_token_threshold: int = field(
