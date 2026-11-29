@@ -161,9 +161,9 @@ class GeminiStructuredClient:
             from google.genai import types  # type: ignore
 
             # SDK 내부의 과도한 기본 재시도(attempts=5, max_delay=60s)와 무한 대기를 방지하고
-            # 본 클라이언트의 제어된 Timeout(90초) + Exponential Backoff(1s->2s->4s)만 적용한다.
+            # 본 클라이언트의 제어된 Timeout(60초) + Exponential Backoff(1s->2s->4s)만 적용한다.
             http_opts = types.HttpOptions(
-                timeout=90_000,
+                timeout=60_000,
                 retry_options=types.HttpRetryOptions(attempts=1),
             )
             self._client = genai.Client(api_key=self._api_key, http_options=http_opts)
@@ -216,6 +216,7 @@ class GeminiStructuredClient:
         backoff_delays = [1, 2, 4]
         last_exc: Exception | None = None
         thinking_stripped = False
+        timeout_retries = 0
 
         for attempt in range(len(backoff_delays) + 1):
             try:
@@ -255,6 +256,16 @@ class GeminiStructuredClient:
                     config_kwargs.pop("thinking_config", None)
                     gen_config = types.GenerateContentConfig(**config_kwargs)
                     continue
+                is_timeout = isinstance(exc, TimeoutError) or "timed out" in err_lower or "timeout" in err_lower
+                if is_timeout:
+                    if timeout_retries < 1:
+                        timeout_retries += 1
+                        time.sleep(backoff_delays[0])
+                        continue
+                    raise TimeoutError(
+                        f"모델 '{model}' 응답이 60초를 초과했습니다. "
+                        f"사이드바에서 'gemini-3.5-flash-lite' 모델을 선택하거나 Thinking Level을 낮춰 다시 시도해 주세요."
+                    ) from exc
                 if attempt < len(backoff_delays) and is_transient_error(exc):
                     time.sleep(backoff_delays[attempt])
                     continue

@@ -106,9 +106,9 @@ class PipelineConfig:
     standard_thinking: ThinkingLevel = "medium"
 
     verifier_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_VERIFIER_MODEL", "gemini-3.8-flash")
+        default_factory=lambda: os.getenv("GEMINI_VERIFIER_MODEL", "gemini-3.5-flash-lite")
     )
-    verifier_thinking: ThinkingLevel = "medium"
+    verifier_thinking: ThinkingLevel = "high"
 
     # 컨텍스트 전략 및 Hybrid RAG 설정
     long_context_token_threshold: int = field(
