@@ -1,0 +1,30 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & local environment
+.env
+.env.local
+
+# Runtime workspace artifacts (keep folder structure via .gitkeep)
+workspace/inputs/*
+!workspace/inputs/.gitkeep
+workspace/outputs/*
+!workspace/outputs/.gitkeep
+workspace/checkpoints/*
+!workspace/checkpoints/.gitkeep
+workspace/logs/*
+!workspace/logs/.gitkeep
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

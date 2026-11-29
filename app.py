@@ -1,0 +1,634 @@
+"""대학교 전공 강의 자료 요점정리 & 100% 객관식 예상문제 생성 Streamlit 앱."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import streamlit as st
+
+from src.config import (
+    AVAILABLE_GEMINI_MODELS,
+    THINKING_LEVELS,
+    PipelineConfig,
+    ensure_workspace_dirs,
+    get_env_api_key,
+)
+from src.exporter import CHOICE_SYMBOLS
+from src.harness import CheckpointManager, save_uploaded_input
+from src.schemas import StudyGuideDraft
+from src.workflow import StudyGuideWorkflowRunner
+
+# Mock 테스트 모드에서 파일 업로드 없이도 즉시 시험해 볼 수 있는 내장 샘플 강의 자료
+SAMPLE_LECTURE_MD = """# 1장. 프로세스와 스레드 (Process & Thread)
+
+운영체제에서 프로세스(Process)는 실행 중인 프로그램의 인스턴스이며, 독립적인 주소 공간(Code, Data, Heap, Stack)을 할당받는다.
+반면 스레드(Thread)는 프로세스 내부의 실행 흐름 단위로, 같은 프로세스 내 스레드들은 Code, Data, Heap 영역을 공유하지만 각 스레드는 고유한 Stack과 레지스터(PC 포함)를 독립적으로 유지한다.
+문맥 교환(Context Switch)은 CPU가 현재 실행 중인 프로세스 상태를 PCB(Process Control Block)에 저장하고 다음 프로세스 상태를 복원하는 과정으로, 주소 공간(TLB/캐시) 전환 때문에 스레드 간 전환보다 오버헤드가 크다.
+
+# 2장. CPU 스케줄링 (CPU Scheduling)
+
+CPU 스케줄링의 목표는 CPU 이용률과 처리량(Throughput)을 최대화하고, 반환 시간(Turnaround Time), 대기 시간(Waiting Time), 응답 시간(Response Time)을 최소화하는 것이다.
+SJF(Shortest-Job-First) 스케줄링은 평균 대기 시간을 수학적으로 최소화하지만, 긴 작업이 영원히 CPU를 할당받지 못하는 기아 현상(Starvation)을 유발할 수 있으며 이는 에이징(Aging) 기법으로 완화한다.
+라운드 로빈(Round Robin, RR)은 시분할 시스템을 위해 고정된 시간 할당량(Time Quantum, q)을 부여하며, q가 너무 크면 FCFS처럼 동작하고 너무 작으면 문맥 교환 오버헤드가 급증한다.
+
+# 3장. 교착상태와 동기화 (Deadlock & Synchronization)
+
+임계 구역(Critical Section) 문제를 해결하려면 상호 배제(Mutual Exclusion), 진행(Progress), 한정된 대기(Bounded Waiting) 세 가지 조건을 모두 만족해야 한다.
+교착상태(Deadlock)는 상호 배제, 점유와 대기(Hold and Wait), 비선점(No Preemption), 순환 대기(Circular Wait) 네 가지 필요조건이 동시에 성립할 때 발생한다.
+은행원 알고리즘(Banker's Algorithm)은 자원 할당 전 안전 상태(Safe State) 여부를 검사하는 교착상태 회피(Avoidance) 기법이며, 예방(Prevention)과 달리 자원 이용률 저하를 줄이지만 최대 자원 요구량을 사전에 알아야 한다.
+"""
+
+NODE_PROGRESS_MAP: dict[str, float] = {
+    "ingest_and_preprocess": 0.18,
+    "extract_key_concepts": 0.42,
+    "draft_summary_and_mcqs": 0.65,
+    "evaluate_quality": 0.82,
+    "improve_draft": 0.74,
+    "export_txt": 1.00,
+}
+
+STOP_REASON_LABELS: dict[str, str] = {
+    "passed_rubric": "루브릭 검증 통과 (정상 완료)",
+    "max_rounds_reached": "최대 개선 라운드 도달 (Hard Stop — 최선 결과 반환)",
+    "budget_tokens_exceeded": "최대 토큰 예산 한도 도달 (Graceful Degradation)",
+    "budget_cost_exceeded": "최대 비용(USD) 예산 한도 도달 (Graceful Degradation)",
+    "budget_steps_exceeded": "최대 스텝 한도 도달 (Graceful Degradation)",
+}
+
+
+def _init_session_state() -> None:
+    """Streamlit 세션 상태를 초기화한다 (API 키는 세션 메모리에만 유지)."""
+    ensure_workspace_dirs()
+    defaults: dict[str, Any] = {
+        "api_key_input": "",
+        "last_result": None,
+        "user_answers": {},
+        "graded": False,
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+
+
+def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
+    """좌측 사이드바: 실행 모드, API 키, 출제 옵션, 모델 라우팅, 예산 가드레일, 체크포인트 재개."""
+    with st.sidebar:
+        st.header("설정 및 가드레일 제어")
+
+        # 1) 실행 모드 토글
+        mode_choice = st.radio(
+            "실행 모드",
+            options=["Mock 테스트 모드", "실제 Gemini API 모드"],
+            index=0,
+            help="Mock 테스트 모드는 API 키 없이 전체 LangGraph 파이프라인과 UI를 즉시 검증합니다.",
+        )
+        mock_mode = mode_choice == "Mock 테스트 모드"
+
+        # 2) API 키 입력 (.env 자동 로드 + 마스킹 입력, 세션 메모리 전용)
+        env_key = get_env_api_key()
+        st.subheader("Gemini API 인증")
+        if env_key:
+            st.caption("`.env`에서 `GEMINI_API_KEY`가 자동 감지되었습니다.")
+        else:
+            st.caption("`.env`에 키가 없으면 아래에 직접 입력하거나 Mock 모드를 사용하세요.")
+
+        ui_api_key = st.text_input(
+            "GEMINI_API_KEY (선택/덮어쓰기)",
+            type="password",
+            key="api_key_input",
+            placeholder="AIza... (세션 메모리에만 유지)",
+            help="입력된 키는 메모리(session_state)에만 유지되며 로그나 체크포인트에 절대 저장되지 않습니다.",
+        )
+        effective_api_key = ui_api_key.strip() or env_key
+
+        st.divider()
+
+        # 3) 출제 옵션
+        st.subheader("객관식 출제 옵션")
+        num_questions = st.slider(
+            "객관식 문항 수",
+            min_value=5,
+            max_value=30,
+            value=10,
+            step=1,
+        )
+        choice_label = st.radio(
+            "보기 수",
+            options=["4지선다", "5지선다"],
+            index=0,
+            horizontal=True,
+        )
+        num_choices = 4 if choice_label == "4지선다" else 5
+
+        st.divider()
+
+        # 4) 모델 라우팅 & Thinking Level 설정
+        st.subheader("모델 라우팅 & Thinking Level")
+        with st.expander("단계별 Gemini 모델 / Thinking 설정", expanded=False):
+            light_model = st.selectbox(
+                "경량 모델 (단원 추출/요약)",
+                options=AVAILABLE_GEMINI_MODELS,
+                index=0,
+            )
+            light_thinking = st.selectbox(
+                "경량 Thinking Level",
+                options=THINKING_LEVELS,
+                index=THINKING_LEVELS.index("low"),
+            )
+
+            standard_model = st.selectbox(
+                "일반 모델 (통합/객관식 출제)",
+                options=AVAILABLE_GEMINI_MODELS,
+                index=1,
+            )
+            standard_thinking = st.selectbox(
+                "일반 Thinking Level",
+                options=THINKING_LEVELS,
+                index=THINKING_LEVELS.index("medium"),
+            )
+
+            verifier_model = st.selectbox(
+                "검증 모델 (독립 Verifier)",
+                options=AVAILABLE_GEMINI_MODELS,
+                index=2,
+            )
+            verifier_thinking = st.selectbox(
+                "검증 Thinking Level",
+                options=THINKING_LEVELS,
+                index=THINKING_LEVELS.index("high"),
+            )
+
+        st.divider()
+
+        # 5) 예산 가드레일 설정
+        st.subheader("예산 가드레일 (Budget Guardrail)")
+        max_rounds = st.number_input(
+            "최대 개선 라운드 (max_rounds)",
+            min_value=1,
+            max_value=5,
+            value=3,
+            step=1,
+        )
+        max_tokens = st.number_input(
+            "최대 누적 토큰 한도",
+            min_value=5_000,
+            max_value=1_000_000,
+            value=120_000,
+            step=5_000,
+        )
+        max_cost_usd = st.number_input(
+            "최대 예상 비용 한도 (USD)",
+            min_value=0.05,
+            max_value=20.0,
+            value=1.00,
+            step=0.10,
+            format="%.2f",
+        )
+
+        st.divider()
+
+        # 6) 체크포인트 재개 (Resume)
+        st.subheader("체크포인트 재개 (Resume)")
+        cp_manager = CheckpointManager()
+        checkpoints = cp_manager.list_checkpoints()
+        resume_run_id: str | None = None
+        trigger_resume = False
+
+        if checkpoints:
+            option_labels = [
+                f"{cp['run_id']} | {cp['lecture_title']} ({cp['status']}, 마지막={cp['last_completed_node'] or '시작 전'})"
+                for cp in checkpoints
+            ]
+            selected_idx = st.selectbox(
+                "이전 실행 선택",
+                options=list(range(len(checkpoints))),
+                format_func=lambda idx: option_labels[idx],
+            )
+            resume_run_id = checkpoints[selected_idx]["run_id"]
+            trigger_resume = st.button(
+                "선택한 실행 이어서 재개 (Resume)",
+                use_container_width=True,
+            )
+        else:
+            st.caption("저장된 체크포인트가 아직 없습니다.")
+
+    config = PipelineConfig(
+        mock_mode=mock_mode,
+        num_questions=int(num_questions),
+        num_choices=int(num_choices),
+        light_model=light_model,
+        light_thinking=light_thinking,  # type: ignore[arg-type]
+        standard_model=standard_model,
+        standard_thinking=standard_thinking,  # type: ignore[arg-type]
+        verifier_model=verifier_model,
+        verifier_thinking=verifier_thinking,  # type: ignore[arg-type]
+        max_rounds=int(max_rounds),
+        max_tokens=int(max_tokens),
+        max_cost_usd=float(max_cost_usd),
+    )
+    return config, effective_api_key, resume_run_id, trigger_resume
+
+
+def _execute_workflow_with_live_ui(
+    *,
+    config: PipelineConfig,
+    api_key: str,
+    lecture_title: str | None = None,
+    input_paths: list[Path] | None = None,
+    run_id: str | None = None,
+    resume_run_id: str | None = None,
+) -> dict[str, Any]:
+    """st.status와 진행 바로 실시간 상태를 표시하며 LangGraph 워크플로우를 실행한다."""
+    progress_bar = st.progress(0.0, text="워크플로우 초기화 중...")
+    metric_cols = st.columns(4)
+    strategy_slot = metric_cols[0].empty()
+    round_slot = metric_cols[1].empty()
+    tokens_slot = metric_cols[2].empty()
+    cost_slot = metric_cols[3].empty()
+
+    strategy_slot.metric("컨텍스트 전략", "분석 중...")
+    round_slot.metric("개선 라운드", f"0 / {config.max_rounds}")
+    tokens_slot.metric("누적 토큰", "0")
+    cost_slot.metric("누적 비용 (USD)", "$0.0000")
+
+    with st.status("LangGraph 결정론적 워크플로우 실행 중...", expanded=True) as status_box:
+
+        def on_progress(event: dict[str, Any]) -> None:
+            node = event.get("node", "")
+            label = event.get("label", node)
+            phase = event.get("phase", "")
+            detail = event.get("detail", "")
+            strategy = event.get("context_strategy", "")
+            r_num = event.get("round_num", 0)
+            max_r = event.get("max_rounds", config.max_rounds)
+            tot_tok = event.get("total_tokens", 0)
+            est_cost = event.get("estimated_cost_usd", 0.0)
+
+            prog = NODE_PROGRESS_MAP.get(node, 0.5)
+            if phase == "start":
+                progress_bar.progress(max(0.05, prog - 0.08), text=f"실행 중: {label}")
+                status_box.write(f"▶ **{label}** 시작... {detail}")
+            else:
+                progress_bar.progress(prog, text=f"완료: {label}")
+                status_box.write(f"✔ **{label}** 완료 — {detail}")
+
+            if strategy:
+                strategy_display = (
+                    "Long Context" if strategy == "long_context" else "Hybrid RAG (RRF)"
+                )
+                strategy_slot.metric("컨텍스트 전략", strategy_display)
+            round_slot.metric("개선 라운드", f"{r_num} / {max_r}")
+            tokens_slot.metric("누적 토큰", f"{tot_tok:,}")
+            cost_slot.metric("누적 비용 (USD)", f"${est_cost:.4f}")
+
+        runner = StudyGuideWorkflowRunner(
+            config=config,
+            api_key=api_key,
+            progress_callback=on_progress,
+        )
+        if resume_run_id:
+            result = runner.resume(resume_run_id)
+        else:
+            result = runner.run(
+                lecture_title=lecture_title or "전공 강의 요약",
+                input_files=input_paths or [],
+                run_id=run_id,
+            )
+
+        stop_label = STOP_REASON_LABELS.get(
+            result.get("stop_reason", ""), result.get("stop_reason", "완료")
+        )
+        progress_bar.progress(1.0, text=f"완료: {stop_label}")
+        status_box.update(label=f"워크플로우 완료 — {stop_label}", state="complete")
+
+    return dict(result)
+
+
+def _render_tab_summary(draft: StudyGuideDraft) -> None:
+    """탭 1 — 요점정리: 전체 개관, 단원별 요점(출처 표기), 핵심 용어, 흔한 오개념."""
+    st.subheader("전체 개관")
+    st.info(draft.overview)
+
+    st.subheader("단원별 핵심 요점")
+    for idx, section in enumerate(draft.section_summaries, start=1):
+        cit_text = ", ".join(c.format_tag() for c in section.citations)
+        with st.expander(f"{idx}. {section.section_title}  {cit_text}", expanded=True):
+            for bullet in section.bullet_points:
+                st.markdown(f"- {bullet}")
+
+    st.subheader("시험 대비 핵심 용어 정리")
+    glossary_rows = [
+        {
+            "용어": item.term,
+            "핵심 정의": item.definition,
+            "출처": item.citation.format_tag(),
+        }
+        for item in draft.glossary
+    ]
+    st.table(glossary_rows)
+
+    st.subheader("흔한 오개념 요약 (시험 함정 포인트)")
+    for idx, item in enumerate(draft.misconceptions, start=1):
+        st.warning(
+            f"**{idx}. 오개념:** {item.misconception}\n\n"
+            f"**정정:** {item.correction} `{item.citation.format_tag()}`"
+        )
+
+
+def _render_tab_mcqs(draft: StudyGuideDraft, run_id: str) -> None:
+    """탭 2 — 객관식 예상문제 (자가 테스트 뷰 + 채점 + 정답/해설 토글)."""
+    col_top_l, col_top_r = st.columns([2, 1])
+    with col_top_l:
+        st.caption("먼저 보기를 선택해 스스로 풀어본 뒤 채점하거나, 우측 토글로 정답과 상세 해설을 확인하세요.")
+    with col_top_r:
+        show_solutions = st.toggle("정답 및 해설 보기", value=False, key=f"toggle_sol_{run_id}")
+
+    answers: dict[int, int] = st.session_state.get("user_answers", {})
+
+    for mcq in draft.mcqs:
+        st.markdown(
+            f"#### 문제 {mcq.id}. {mcq.question}  "
+            f"`{mcq.topic}` · `난이도: {mcq.difficulty}`"
+        )
+        choice_options = [
+            f"{CHOICE_SYMBOLS[i] if i < len(CHOICE_SYMBOLS) else f'({i + 1})'} {text}"
+            for i, text in enumerate(mcq.choices)
+        ]
+        selected_label = st.radio(
+            label=f"문제 {mcq.id} 보기 선택",
+            options=choice_options,
+            index=None,
+            key=f"mcq_{run_id}_{mcq.id}",
+            label_visibility="collapsed",
+        )
+        if selected_label is not None:
+            answers[mcq.id] = choice_options.index(selected_label) + 1
+
+        # 채점 완료 또는 정답/해설 토글 ON 시 해설 표시
+        if st.session_state.get("graded") or show_solutions:
+            user_pick = answers.get(mcq.id)
+            correct_sym = CHOICE_SYMBOLS[mcq.answer_index - 1]
+            if user_pick is not None:
+                if user_pick == mcq.answer_index:
+                    st.success(f"정답입니다! ({correct_sym} {mcq.answer_index}번)")
+                else:
+                    st.error(
+                        f"오답입니다. 선택: {user_pick}번 / 정답: {correct_sym} ({mcq.answer_index}번)"
+                    )
+            st.markdown(
+                f"> **정답:** {correct_sym} ({mcq.answer_index}번) | **출처:** `{mcq.citation.format_tag()}`  \n"
+                f"> **해설:** {mcq.explanation}"
+            )
+        st.divider()
+
+    st.session_state["user_answers"] = answers
+
+    btn_col1, btn_col2 = st.columns([1, 1])
+    with btn_col1:
+        if st.button("자가 테스트 채점하기", type="primary", use_container_width=True):
+            st.session_state["graded"] = True
+            st.rerun()
+    with btn_col2:
+        if st.button("선택 초기화", use_container_width=True):
+            st.session_state["user_answers"] = {}
+            st.session_state["graded"] = False
+            for mcq in draft.mcqs:
+                st.session_state.pop(f"mcq_{run_id}_{mcq.id}", None)
+            st.rerun()
+
+    if st.session_state.get("graded"):
+        total = len(draft.mcqs)
+        correct = sum(
+            1 for mcq in draft.mcqs if answers.get(mcq.id) == mcq.answer_index
+        )
+        answered = len(answers)
+        score_pct = (correct / total * 100.0) if total else 0.0
+        st.success(
+            f"**채점 결과:** {correct} / {total} 문항 정답 ({score_pct:.1f}점) — 응답한 문항 수: {answered}/{total}"
+        )
+
+
+def _render_tab_txt_export(result: dict[str, Any]) -> None:
+    """탭 3 — TXT 미리보기 & 원클릭 다운로드 + 로컬 자동 저장 경로."""
+    txt_content = result.get("output_txt", "")
+    output_path = result.get("output_path", "")
+    download_name = Path(output_path).name if output_path else f"{result.get('run_id', 'study_guide')}.txt"
+
+    if output_path:
+        st.success(f"로컬 자동 저장 경로: `{output_path}`")
+
+    st.download_button(
+        label=".txt 파일 다운로드 (UTF-8)",
+        data=txt_content.encode("utf-8"),
+        file_name=download_name,
+        mime="text/plain; charset=utf-8",
+        type="primary",
+        use_container_width=True,
+    )
+    st.text_area(
+        "생성된 UTF-8 TXT 전문 미리보기",
+        value=txt_content,
+        height=520,
+    )
+
+
+def _render_tab_logs_and_quality(result: dict[str, Any]) -> None:
+    """탭 4 — 실행 로그 & 품질 리포트 (latency, 토큰/비용, Verifier 라운드별 점수/피드백, stop_reason)."""
+    stop_reason = result.get("stop_reason", "")
+    stop_desc = STOP_REASON_LABELS.get(stop_reason, stop_reason or "미기록")
+
+    top_cols = st.columns(4)
+    top_cols[0].metric("종료 사유 (stop_reason)", stop_reason or "-")
+    top_cols[1].metric(
+        "총 누적 토큰",
+        f"{int(result.get('input_tokens', 0)) + int(result.get('output_tokens', 0)):,}",
+    )
+    top_cols[2].metric(
+        "총 추정 비용 (USD)",
+        f"${float(result.get('estimated_cost_usd', 0.0)):.5f}",
+    )
+    top_cols[3].metric("최고 루브릭 점수", f"{float(result.get('best_score', 0.0)):.2f} / 10")
+    st.caption(f"종료 상세: {stop_desc} | JSONL 로그: `{result.get('log_path', '-')}`")
+
+    st.subheader("Verifier 라운드별 품질 점수 및 피드백")
+    eval_history = result.get("evaluation_history", [])
+    if eval_history:
+        score_rows = []
+        for ev in eval_history:
+            sc = ev.get("scores", {})
+            score_rows.append(
+                {
+                    "라운드": ev.get("round_num", 0),
+                    "통과 여부": "PASS" if ev.get("passed") else "RETRY",
+                    "종합 점수": ev.get("overall_score", 0.0),
+                    "Faithfulness": sc.get("faithfulness", 0.0),
+                    "Citation": sc.get("citation", 0.0),
+                    "객관식 품질": sc.get("mcq_quality", 0.0),
+                    "Coverage & Schema": sc.get("coverage_and_schema", 0.0),
+                    "정답 분포 균형": "OK" if ev.get("answer_distribution_ok") else "편향",
+                }
+            )
+        st.table(score_rows)
+
+        for ev in eval_history:
+            with st.expander(
+                f"Round {ev.get('round_num', 0)} 상세 피드백 (점수: {ev.get('overall_score', 0.0):.2f})",
+                expanded=not ev.get("passed", False),
+            ):
+                st.write(f"**수정 피드백:** {ev.get('feedback', '-')}")
+                issues = ev.get("issues", [])
+                if issues:
+                    st.write("**발견된 이슈:**")
+                    for issue in issues:
+                        st.markdown(f"- {issue}")
+    else:
+        st.info("Verifier 평가 이력이 없습니다.")
+
+    st.subheader("단계별 실행 로그 (Latency · 토큰 · 비용)")
+    step_logs = result.get("step_logs", [])
+    if step_logs:
+        log_rows = [
+            {
+                "단계": log.get("step_name", ""),
+                "라운드": log.get("round_num", 0),
+                "모델": log.get("model", "-") or "-",
+                "소요 시간(초)": log.get("latency_sec", 0.0),
+                "입력 토큰": log.get("input_tokens", 0),
+                "출력 토큰": log.get("output_tokens", 0),
+                "비용(USD)": log.get("cost_usd", 0.0),
+                "상세": log.get("detail", ""),
+            }
+            for log in step_logs
+        ]
+        st.table(log_rows)
+    else:
+        st.info("기록된 단계 로그가 없습니다.")
+
+
+def main() -> None:
+    """Streamlit 앱 메인 엔트리포인트."""
+    st.set_page_config(
+        page_title="전공 강의 요점정리 & 객관식 예상문제 생성기",
+        page_icon="📚",
+        layout="wide",
+    )
+    _init_session_state()
+
+    config, effective_api_key, resume_run_id, trigger_resume = _render_sidebar()
+
+    st.title("전공 강의 요점정리 & 객관식 예상문제 생성기")
+    st.caption(
+        "LangGraph 결정론적 Workflow · Long Context / Hybrid RAG(KURE-v1 + BM25 + RRF) 자동 분기 · "
+        "Google Gemini Structured Output · Bounded Evaluator-Optimizer"
+    )
+
+    # 입력 영역
+    with st.container(border=True):
+        lecture_title = st.text_input(
+            "강의명",
+            value="운영체제 중간고사 핵심 정리",
+            placeholder="예: 데이터베이스 시스템 1~6주차",
+        )
+        uploaded_files = st.file_uploader(
+            "강의 자료 업로드 (.pdf, .txt, .md 다중 업로드 지원)",
+            type=["pdf", "txt", "md"],
+            accept_multiple_files=True,
+        )
+
+        use_sample_in_mock = False
+        if config.mock_mode and not uploaded_files:
+            use_sample_in_mock = st.checkbox(
+                "Mock 테스트용 내장 샘플 강의 자료(운영체제 1~3장)로 바로 실행하기",
+                value=True,
+            )
+
+        run_clicked = st.button(
+            "요점정리 및 예상문제 생성",
+            type="primary",
+            use_container_width=True,
+        )
+
+    # 체크포인트 재개 실행
+    if trigger_resume and resume_run_id:
+        if not config.mock_mode and not effective_api_key:
+            st.error("실제 Gemini API 모드에서는 GEMINI_API_KEY가 필요합니다.")
+        else:
+            try:
+                result = _execute_workflow_with_live_ui(
+                    config=config,
+                    api_key=effective_api_key,
+                    resume_run_id=resume_run_id,
+                )
+                st.session_state["last_result"] = result
+                st.session_state["user_answers"] = {}
+                st.session_state["graded"] = False
+            except Exception as exc:
+                st.error(f"체크포인트 재개 중 오류 발생: {exc}")
+
+    # 신규 실행
+    if run_clicked:
+        if not config.mock_mode and not effective_api_key:
+            st.error(
+                "실제 Gemini API 모드에서는 `.env`의 `GEMINI_API_KEY` 또는 좌측 사이드바 키 입력이 필요합니다. "
+                "API 키 없이 테스트하려면 좌측에서 `Mock 테스트 모드`를 선택하세요."
+            )
+        elif not uploaded_files and not use_sample_in_mock:
+            st.warning("최소 1개 이상의 강의 자료 파일(.pdf, .txt, .md)을 업로드하세요.")
+        else:
+            run_id = f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            saved_paths: list[Path] = []
+            try:
+                if uploaded_files:
+                    for up_file in uploaded_files:
+                        saved_paths.append(
+                            save_uploaded_input(run_id, up_file.name, up_file.getvalue())
+                        )
+                else:
+                    saved_paths.append(
+                        save_uploaded_input(
+                            run_id,
+                            "sample_os_lecture.md",
+                            SAMPLE_LECTURE_MD.encode("utf-8"),
+                        )
+                    )
+
+                result = _execute_workflow_with_live_ui(
+                    config=config,
+                    api_key=effective_api_key,
+                    lecture_title=lecture_title,
+                    input_paths=saved_paths,
+                    run_id=run_id,
+                )
+                st.session_state["last_result"] = result
+                st.session_state["user_answers"] = {}
+                st.session_state["graded"] = False
+            except Exception as exc:
+                st.error(f"워크플로우 실행 중 오류가 발생했습니다: {exc}")
+
+    # 결과 4개 탭 출력
+    result = st.session_state.get("last_result")
+    if result and result.get("draft"):
+        draft = StudyGuideDraft.model_validate(result["draft"])
+        tab1, tab2, tab3, tab4 = st.tabs(
+            [
+                "요점정리",
+                "객관식 예상문제 (자가 테스트)",
+                "TXT 미리보기 & 다운로드",
+                "실행 로그 & 품질 리포트",
+            ]
+        )
+        with tab1:
+            _render_tab_summary(draft)
+        with tab2:
+            _render_tab_mcqs(draft, run_id=result.get("run_id", "current"))
+        with tab3:
+            _render_tab_txt_export(result)
+        with tab4:
+            _render_tab_logs_and_quality(result)
+
+
+if __name__ == "__main__":
+    main()

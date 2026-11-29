@@ -1,0 +1,1014 @@
+"""LangGraph StateGraph 기반 결정론적 워크플로우 오케스트레이션 (Sectioning 병렬 + Bounded Evaluator-Optimizer + Resume)."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import re
+import time
+import uuid
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Callable, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from src.config import PipelineConfig
+from src.exporter import render_study_guide_txt, save_study_guide_txt
+from src.harness import (
+    BudgetTracker,
+    CheckpointManager,
+    RunObservabilityLogger,
+    resolve_input_path,
+    utc_now_iso,
+)
+from src.llm_client import GeminiStructuredClient
+from src.preprocess import load_and_preprocess_files
+from src.prompts import (
+    build_draft_prompt,
+    build_extract_concepts_prompt,
+    build_improve_prompt,
+    build_verify_prompt,
+)
+from src.retriever import (
+    decide_context_strategy,
+    format_pages_as_context,
+    select_section_evidence_with_hybrid_rag,
+)
+from src.schemas import (
+    Citation,
+    DocumentPage,
+    EvaluationReport,
+    GlossaryItem,
+    MCQItem,
+    MisconceptionItem,
+    SectionConceptResult,
+    SectionSummary,
+    StepLogEntry,
+    StudyGuideDraft,
+)
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+_CITATION_TAG_RE = re.compile(r"\[[^\]]+,\s*p\.\s*\d+\]")
+
+NODE_LABELS: dict[str, str] = {
+    "ingest_and_preprocess": "1단계: 문서 전처리 및 컨텍스트 전략 분기",
+    "extract_key_concepts": "2단계: 단원별 핵심 개념 병렬 추출 (Sectioning)",
+    "draft_summary_and_mcqs": "3단계: 요점정리 통합 및 100% 객관식 초안 생성",
+    "evaluate_quality": "4단계: 독립 Verifier 루브릭 검증",
+    "improve_draft": "4-1단계: Verifier 피드백 기반 초안 개선",
+    "export_txt": "5단계: UTF-8 TXT 생성 및 저장",
+}
+
+
+class WorkflowState(TypedDict, total=False):
+    """LangGraph StateGraph 공유 상태 스키마."""
+
+    run_id: str
+    lecture_title: str
+    input_files: list[str]
+    source_names: list[str]
+
+    pages: list[dict[str, Any]]
+    chunks: list[dict[str, Any]]
+    section_evidence: dict[str, list[dict[str, Any]]]
+    context_strategy: str
+    total_input_tokens: int
+    context_text: str
+
+    section_concepts: list[dict[str, Any]]
+    draft: dict[str, Any]
+    best_draft: dict[str, Any]
+    best_score: float
+
+    evaluation: dict[str, Any]
+    evaluation_history: list[dict[str, Any]]
+    round_num: int
+
+    steps: int
+    input_tokens: int
+    output_tokens: int
+    estimated_cost_usd: float
+    step_logs: list[dict[str, Any]]
+
+    output_txt: str
+    output_path: str
+    log_path: str
+    checkpoint_path: str
+
+    last_completed_node: str
+    stop_reason: str
+    error_message: str
+
+
+def _run_coroutine_safely(coro):
+    """이미 실행 중인 이벤트 루프(Streamlit 등) 유무와 무관하게 코루틴을 안전하게 실행한다."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def run_programmatic_draft_checks(
+    draft_dict: dict[str, Any],
+    *,
+    expected_num_questions: int,
+    expected_num_choices: int,
+) -> dict[str, Any]:
+    """Verifier LLM 호출 전 코드 수준에서 스키마·문항수·보기수·정답분포·출처를 결정론적으로 검사한다."""
+    issues: list[str] = []
+    schema_valid = True
+    try:
+        draft = StudyGuideDraft.model_validate(draft_dict)
+    except Exception as exc:
+        return {
+            "schema_valid": False,
+            "answer_distribution_ok": False,
+            "citation_coverage_ratio": 0.0,
+            "explanation_has_distractor_analysis": False,
+            "answer_counts": {},
+            "issues": [f"Pydantic 스키마 검증 실패: {exc}"],
+        }
+
+    if len(draft.mcqs) != expected_num_questions:
+        schema_valid = False
+        issues.append(
+            f"문항 수 불일치: 요구={expected_num_questions}문항, 실제={len(draft.mcqs)}문항"
+        )
+
+    for mcq in draft.mcqs:
+        if len(mcq.choices) != expected_num_choices:
+            schema_valid = False
+            issues.append(
+                f"문항 #{mcq.id} 보기 수 불일치: 요구={expected_num_choices}, 실제={len(mcq.choices)}"
+            )
+        if not (1 <= mcq.answer_index <= len(mcq.choices)):
+            schema_valid = False
+            issues.append(f"문항 #{mcq.id} 정답 번호({mcq.answer_index})가 보기 범위를 초과함")
+
+    # 정답 번호 편향 검사
+    answer_counts = Counter(mcq.answer_index for mcq in draft.mcqs)
+    answer_distribution_ok = True
+    if len(draft.mcqs) >= 4:
+        max_share = max(answer_counts.values()) / len(draft.mcqs)
+        if max_share > 0.50 or len(answer_counts) < min(3, expected_num_choices):
+            answer_distribution_ok = False
+            issues.append(
+                f"정답 번호 분포 편향 감지(최대 비중 {max_share:.0%}, 분포={dict(answer_counts)})"
+            )
+
+    # 출처([파일명, p.XX]) 표기 비율 검사
+    total_cit_targets = 0
+    matched_cit_targets = 0
+    for sec in draft.section_summaries:
+        for bp in sec.bullet_points:
+            total_cit_targets += 1
+            if _CITATION_TAG_RE.search(bp) or sec.citations:
+                matched_cit_targets += 1
+    for mcq in draft.mcqs:
+        total_cit_targets += 1
+        if _CITATION_TAG_RE.search(mcq.explanation) and mcq.citation.source:
+            matched_cit_targets += 1
+        else:
+            issues.append(f"문항 #{mcq.id} 해설에 출처 태그([파일명, p.XX])가 누락됨")
+
+    citation_ratio = (
+        round(matched_cit_targets / total_cit_targets, 3) if total_cit_targets else 1.0
+    )
+
+    # 오답 선지 해설 포함 여부 휴리스틱 검사
+    distractor_markers = ("오답", "틀린", "반면", "혼동", "오개념", "아니다", "잘못")
+    with_distractor = sum(
+        1 for mcq in draft.mcqs if any(m in mcq.explanation for m in distractor_markers)
+    )
+    explanation_has_distractor = (
+        (with_distractor / len(draft.mcqs)) >= 0.8 if draft.mcqs else False
+    )
+    if not explanation_has_distractor:
+        issues.append("일부 객관식 해설에 오답 선지 배제 근거(왜 틀렸는지)가 부족함")
+
+    return {
+        "schema_valid": schema_valid,
+        "answer_distribution_ok": answer_distribution_ok,
+        "citation_coverage_ratio": citation_ratio,
+        "explanation_has_distractor_analysis": explanation_has_distractor,
+        "answer_counts": dict(answer_counts),
+        "issues": issues,
+    }
+
+
+def _build_fallback_draft(state: WorkflowState, config: PipelineConfig) -> dict[str, Any]:
+    """예산 조기 초과 등으로 초안이 없을 때 안전하게 반환할 최소 유효 StudyGuideDraft를 생성한다."""
+    lecture_title = state.get("lecture_title", "전공 강의")
+    pages = state.get("pages", [])
+    source = pages[0]["source"] if pages else "lecture.txt"
+    page_no = int(pages[0]["page"]) if pages else 1
+    cit = Citation(source=source, page=page_no)
+
+    sec_summaries: list[SectionSummary] = []
+    for sec in state.get("section_concepts", []):
+        sec_summaries.append(
+            SectionSummary(
+                section_title=sec.get("section_title", lecture_title),
+                bullet_points=sec.get("summary_points")
+                or [f"{lecture_title} 핵심 요약 {cit.format_tag()}"],
+                citations=[Citation(**c) for c in sec.get("citations", [])] or [cit],
+            )
+        )
+    if not sec_summaries:
+        sec_summaries = [
+            SectionSummary(
+                section_title=lecture_title,
+                bullet_points=[
+                    f"예산 가드레일 도달로 인해 전처리된 강의 자료 기반 요약만 생성되었습니다 {cit.format_tag()}."
+                ],
+                citations=[cit],
+            )
+        ]
+
+    mcqs: list[MCQItem] = []
+    for idx in range(1, config.num_questions + 1):
+        ans = ((idx - 1) % config.num_choices) + 1
+        choices = [f"보기 {c} (예산 한도 도달로 생성된 기본 선택지)" for c in range(1, config.num_choices + 1)]
+        choices[ans - 1] = f"{lecture_title} 강의 자료의 핵심 개념에 부합하는 설명 {cit.format_tag()}"
+        mcqs.append(
+            MCQItem(
+                id=idx,
+                topic=sec_summaries[0].section_title,
+                difficulty="중",
+                question=f"[{lecture_title}] 예산 한도 도달 전 확보된 핵심 내용 확인 문항 {idx}",
+                choices=choices,
+                answer_index=ans,
+                explanation=f"정답은 {ans}번입니다 {cit.format_tag()}. 예산 가드레일 도달로 안전 종료되었습니다.",
+                citation=cit,
+            )
+        )
+
+    fallback = StudyGuideDraft(
+        overview=f"'{lecture_title}' 실행 중 예산 한도에 도달하여 확보된 최선의 결과를 안전하게 반환했습니다.",
+        section_summaries=sec_summaries,
+        glossary=[
+            GlossaryItem(
+                term=lecture_title,
+                definition="강의 자료 기반 핵심 학습 주제",
+                citation=cit,
+            )
+        ],
+        misconceptions=[
+            MisconceptionItem(
+                misconception="예산 한도로 인해 상세 오개념 분석이 중단되었습니다.",
+                correction=f"예산 한도를 늘려 체크포인트에서 재개할 수 있습니다 {cit.format_tag()}.",
+                citation=cit,
+            )
+        ],
+        mcqs=mcqs,
+    )
+    return fallback.model_dump()
+
+
+class StudyGuideWorkflowRunner:
+    """LangGraph StateGraph를 캡슐화한 실행기 (체크포인트·재개·관측성·진행 콜백 통합)."""
+
+    def __init__(
+        self,
+        *,
+        config: PipelineConfig,
+        api_key: str | None = None,
+        checkpoint_manager: CheckpointManager | None = None,
+        progress_callback: ProgressCallback | None = None,
+    ) -> None:
+        self.config = config
+        self.client = GeminiStructuredClient(api_key=api_key, mock_mode=config.mock_mode)
+        self.checkpoints = checkpoint_manager or CheckpointManager()
+        self.progress_callback = progress_callback
+
+    def _emit_progress(
+        self,
+        *,
+        node: str,
+        phase: str,
+        state: WorkflowState,
+        detail: str = "",
+    ) -> None:
+        if self.progress_callback is None:
+            return
+        self.progress_callback(
+            {
+                "node": node,
+                "label": NODE_LABELS.get(node, node),
+                "phase": phase,
+                "context_strategy": state.get("context_strategy", ""),
+                "round_num": state.get("round_num", 0),
+                "max_rounds": self.config.max_rounds,
+                "steps": state.get("steps", 0),
+                "total_tokens": state.get("input_tokens", 0) + state.get("output_tokens", 0),
+                "estimated_cost_usd": state.get("estimated_cost_usd", 0.0),
+                "stop_reason": state.get("stop_reason", ""),
+                "detail": detail,
+            }
+        )
+
+    def _build_graph(self, obs_logger: RunObservabilityLogger):
+        """LangGraph StateGraph 노드 및 조건부 엣지를 구성한다."""
+        config = self.config
+        client = self.client
+        checkpoints = self.checkpoints
+
+        def _budget_from_state(state: WorkflowState) -> BudgetTracker:
+            return BudgetTracker(
+                config=config,
+                steps=int(state.get("steps", 0)),
+                input_tokens=int(state.get("input_tokens", 0)),
+                output_tokens=int(state.get("output_tokens", 0)),
+                estimated_cost_usd=float(state.get("estimated_cost_usd", 0.0)),
+            )
+
+        def _record_and_checkpoint(
+            state: WorkflowState,
+            *,
+            node_name: str,
+            latency_sec: float,
+            model: str = "",
+            in_tok: int = 0,
+            out_tok: int = 0,
+            delta_cost: float = 0.0,
+            passed: bool | None = None,
+            detail: str = "",
+            status: str = "in_progress",
+        ) -> dict[str, Any]:
+            entry = StepLogEntry(
+                timestamp=utc_now_iso(),
+                run_id=state["run_id"],
+                step_name=node_name,
+                round_num=int(state.get("round_num", 0)),
+                latency_sec=round(latency_sec, 4),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_usd=round(delta_cost, 6),
+                model=model,
+                status="ok",
+                passed=passed,
+                stop_reason=state.get("stop_reason", ""),
+                detail=detail,
+            )
+            obs_logger.log_step(entry)
+            logs = list(state.get("step_logs", []))
+            logs.append(entry.model_dump())
+
+            merged = dict(state)
+            merged["step_logs"] = logs
+            merged["last_completed_node"] = node_name
+            merged["log_path"] = str(obs_logger.log_path)
+            cp_path = checkpoints.save(state["run_id"], merged, status=status)
+            merged["checkpoint_path"] = str(cp_path)
+            return merged
+
+        # --------------------------------------------------------------
+        # Node 1: ingest_and_preprocess
+        # --------------------------------------------------------------
+        def ingest_and_preprocess(state: WorkflowState) -> WorkflowState:
+            self._emit_progress(node="ingest_and_preprocess", phase="start", state=state)
+            t0 = time.perf_counter()
+
+            # 최소 권한 원칙: workspace/inputs 화이트리스트 검증
+            verified_paths = [resolve_input_path(p) for p in state["input_files"]]
+            pages: list[DocumentPage] = load_and_preprocess_files(verified_paths)
+            strategy, total_tokens = decide_context_strategy(pages, config)
+
+            chunks_dump: list[dict[str, Any]] = []
+            sec_ev_dump: dict[str, list[dict[str, Any]]] = {}
+
+            if strategy == "long_context":
+                context_text = format_pages_as_context(pages)
+            else:
+                chunks, sec_evidence, context_text = select_section_evidence_with_hybrid_rag(
+                    pages, config
+                )
+                chunks_dump = [c.model_dump() for c in chunks]
+                sec_ev_dump = {
+                    sec: [c.model_dump() for c in ch_list]
+                    for sec, ch_list in sec_evidence.items()
+                }
+
+            tracker = _budget_from_state(state)
+            tracker.record_usage(model="mock-gemini", input_tokens=0, output_tokens=0, step_increment=1)
+
+            updated: WorkflowState = {
+                **state,
+                "source_names": [p.name for p in verified_paths],
+                "pages": [p.model_dump() for p in pages],
+                "chunks": chunks_dump,
+                "section_evidence": sec_ev_dump,
+                "context_strategy": strategy,
+                "total_input_tokens": total_tokens,
+                "context_text": context_text,
+                "steps": tracker.steps,
+                "input_tokens": tracker.input_tokens,
+                "output_tokens": tracker.output_tokens,
+                "estimated_cost_usd": tracker.estimated_cost_usd,
+            }
+            detail = f"페이지 {len(pages)}개, 추정 입력 토큰 {total_tokens:,}, 전략={strategy}"
+            updated = _record_and_checkpoint(
+                updated,
+                node_name="ingest_and_preprocess",
+                latency_sec=time.perf_counter() - t0,
+                detail=detail,
+            )
+            self._emit_progress(
+                node="ingest_and_preprocess", phase="done", state=updated, detail=detail
+            )
+            return updated
+
+        # --------------------------------------------------------------
+        # Node 2: extract_key_concepts (asyncio.gather Sectioning 병렬 처리)
+        # --------------------------------------------------------------
+        def extract_key_concepts(state: WorkflowState) -> WorkflowState:
+            self._emit_progress(node="extract_key_concepts", phase="start", state=state)
+            t0 = time.perf_counter()
+            tracker = _budget_from_state(state)
+            exceeded, reason = tracker.check_exceeded()
+            if exceeded:
+                updated = {**state, "stop_reason": reason}
+                return _record_and_checkpoint(
+                    updated,
+                    node_name="extract_key_concepts",
+                    latency_sec=time.perf_counter() - t0,
+                    detail=f"예산 초과로 스킵({reason})",
+                )
+
+            pages = state.get("pages", [])
+            grouped_pages: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for pg in pages:
+                grouped_pages[pg.get("section", "본문")].append(pg)
+
+            route = config.get_route("extract")
+            section_evidence = state.get("section_evidence", {})
+
+            async def _extract_all_sections() -> list[tuple[str, Any]]:
+                sem = asyncio.Semaphore(config.max_concurrent_sections)
+
+                async def _run_one(sec_title: str, sec_pages: list[dict[str, Any]]):
+                    async with sem:
+                        if state.get("context_strategy") == "hybrid_rag" and sec_title in section_evidence:
+                            sec_ctx = "\n\n".join(
+                                f"### [{ch['source']}, p.{ch['page']}] 단원: {ch['section']}\n{ch['text']}"
+                                for ch in section_evidence[sec_title]
+                            )
+                        else:
+                            sec_ctx = "\n\n".join(
+                                f"### [{pg['source']}, p.{pg['page']}] 단원: {pg['section']}\n{pg['clean_text']}"
+                                for pg in sec_pages
+                            )
+
+                        sys_inst, usr_prompt = build_extract_concepts_prompt(
+                            lecture_title=state["lecture_title"],
+                            section_title=sec_title,
+                            section_context=sec_ctx,
+                        )
+                        res = await client.generate_structured_async(
+                            model=route.model_name,
+                            thinking_level=route.thinking_level,
+                            system_instruction=sys_inst,
+                            user_prompt=usr_prompt,
+                            response_schema=SectionConceptResult,
+                            temperature=0.15,
+                            mock_context={
+                                "section_title": sec_title,
+                                "section_pages": sec_pages,
+                            },
+                        )
+                        return sec_title, res
+
+                tasks = [
+                    _run_one(sec_title, sec_pages)
+                    for sec_title, sec_pages in grouped_pages.items()
+                ]
+                return await asyncio.gather(*tasks)
+
+            section_results = _run_coroutine_safely(_extract_all_sections())
+
+            concepts_dump: list[dict[str, Any]] = []
+            step_in_tok = 0
+            step_out_tok = 0
+            used_model = route.model_name
+            for _, llm_res in section_results:
+                concepts_dump.append(llm_res.parsed.model_dump())
+                step_in_tok += llm_res.input_tokens
+                step_out_tok += llm_res.output_tokens
+                used_model = llm_res.model
+
+            delta_cost = tracker.record_usage(
+                model=used_model,
+                input_tokens=step_in_tok,
+                output_tokens=step_out_tok,
+                step_increment=1,
+            )
+
+            updated: WorkflowState = {
+                **state,
+                "section_concepts": concepts_dump,
+                "steps": tracker.steps,
+                "input_tokens": tracker.input_tokens,
+                "output_tokens": tracker.output_tokens,
+                "estimated_cost_usd": tracker.estimated_cost_usd,
+            }
+            detail = f"총 {len(concepts_dump)}개 단원 병렬 추출 완료 (model={used_model})"
+            updated = _record_and_checkpoint(
+                updated,
+                node_name="extract_key_concepts",
+                latency_sec=time.perf_counter() - t0,
+                model=used_model,
+                in_tok=step_in_tok,
+                out_tok=step_out_tok,
+                delta_cost=delta_cost,
+                detail=detail,
+            )
+            self._emit_progress(
+                node="extract_key_concepts", phase="done", state=updated, detail=detail
+            )
+            return updated
+
+        # --------------------------------------------------------------
+        # Node 3: draft_summary_and_mcqs
+        # --------------------------------------------------------------
+        def draft_summary_and_mcqs(state: WorkflowState) -> WorkflowState:
+            self._emit_progress(node="draft_summary_and_mcqs", phase="start", state=state)
+            t0 = time.perf_counter()
+            tracker = _budget_from_state(state)
+            exceeded, reason = tracker.check_exceeded()
+            if exceeded:
+                fallback = state.get("best_draft") or _build_fallback_draft(state, config)
+                updated = {**state, "draft": fallback, "best_draft": fallback, "stop_reason": reason}
+                return _record_and_checkpoint(
+                    updated,
+                    node_name="draft_summary_and_mcqs",
+                    latency_sec=time.perf_counter() - t0,
+                    detail=f"예산 초과로 폴백 초안 반환({reason})",
+                )
+
+            route = config.get_route("draft")
+            concepts_json = json.dumps(
+                state.get("section_concepts", []), ensure_ascii=False, indent=2
+            )
+            sys_inst, usr_prompt = build_draft_prompt(
+                lecture_title=state["lecture_title"],
+                full_context=state.get("context_text", ""),
+                extracted_concepts_json=concepts_json,
+                num_questions=config.num_questions,
+                num_choices=config.num_choices,
+            )
+            res = client.generate_structured(
+                model=route.model_name,
+                thinking_level=route.thinking_level,
+                system_instruction=sys_inst,
+                user_prompt=usr_prompt,
+                response_schema=StudyGuideDraft,
+                temperature=0.25,
+                mock_context={
+                    "lecture_title": state["lecture_title"],
+                    "num_questions": config.num_questions,
+                    "num_choices": config.num_choices,
+                    "round_num": int(state.get("round_num", 0)),
+                    "section_concepts": state.get("section_concepts", []),
+                    "pages": state.get("pages", []),
+                },
+            )
+            delta_cost = tracker.record_usage(
+                model=res.model,
+                input_tokens=res.input_tokens,
+                output_tokens=res.output_tokens,
+                step_increment=1,
+            )
+            draft_dict = res.parsed.model_dump()
+
+            updated: WorkflowState = {
+                **state,
+                "draft": draft_dict,
+                "best_draft": state.get("best_draft") or draft_dict,
+                "best_score": float(state.get("best_score", 0.0)),
+                "steps": tracker.steps,
+                "input_tokens": tracker.input_tokens,
+                "output_tokens": tracker.output_tokens,
+                "estimated_cost_usd": tracker.estimated_cost_usd,
+            }
+            detail = f"객관식 {len(draft_dict.get('mcqs', []))}문항({config.num_choices}지선다) 초안 생성"
+            updated = _record_and_checkpoint(
+                updated,
+                node_name="draft_summary_and_mcqs",
+                latency_sec=time.perf_counter() - t0,
+                model=res.model,
+                in_tok=res.input_tokens,
+                out_tok=res.output_tokens,
+                delta_cost=delta_cost,
+                detail=detail,
+            )
+            self._emit_progress(
+                node="draft_summary_and_mcqs", phase="done", state=updated, detail=detail
+            )
+            return updated
+
+        # --------------------------------------------------------------
+        # Node 4: evaluate_quality (독립 Verifier 루브릭 검증)
+        # --------------------------------------------------------------
+        def evaluate_quality(state: WorkflowState) -> WorkflowState:
+            self._emit_progress(node="evaluate_quality", phase="start", state=state)
+            t0 = time.perf_counter()
+            tracker = _budget_from_state(state)
+
+            draft_dict = state.get("draft") or state.get("best_draft") or _build_fallback_draft(state, config)
+
+            # 예산 이미 초과 시 즉시 Graceful Degradation
+            exceeded, reason = tracker.check_exceeded()
+            if exceeded:
+                updated = {**state, "stop_reason": reason}
+                return _record_and_checkpoint(
+                    updated,
+                    node_name="evaluate_quality",
+                    latency_sec=time.perf_counter() - t0,
+                    detail=f"예산 초과로 검증 생략 후 안전 종료({reason})",
+                )
+
+            prog_checks = run_programmatic_draft_checks(
+                draft_dict,
+                expected_num_questions=config.num_questions,
+                expected_num_choices=config.num_choices,
+            )
+
+            route = config.get_route("verify")
+            sys_inst, usr_prompt = build_verify_prompt(
+                lecture_title=state["lecture_title"],
+                full_context=state.get("context_text", ""),
+                draft_dict=draft_dict,
+                num_questions=config.num_questions,
+                num_choices=config.num_choices,
+                programmatic_checks=prog_checks,
+            )
+            res = client.generate_structured(
+                model=route.model_name,
+                thinking_level=route.thinking_level,
+                system_instruction=sys_inst,
+                user_prompt=usr_prompt,
+                response_schema=EvaluationReport,
+                temperature=0.0,
+                mock_context={
+                    "programmatic_checks": prog_checks,
+                    "round_num": int(state.get("round_num", 0)),
+                },
+            )
+            delta_cost = tracker.record_usage(
+                model=res.model,
+                input_tokens=res.input_tokens,
+                output_tokens=res.output_tokens,
+                step_increment=1,
+            )
+
+            report: EvaluationReport = res.parsed  # type: ignore[assignment]
+            # 코드 수준의 결정론적 가드레일 강제 적용
+            hard_pass = (
+                report.passed
+                and prog_checks["schema_valid"]
+                and prog_checks["answer_distribution_ok"]
+                and report.overall_score >= config.pass_score_threshold
+            )
+            merged_issues = list(dict.fromkeys(list(report.issues) + list(prog_checks["issues"])))
+            final_report = report.model_copy(
+                update={
+                    "passed": hard_pass,
+                    "issues": merged_issues,
+                    "schema_valid": prog_checks["schema_valid"],
+                    "answer_distribution_ok": prog_checks["answer_distribution_ok"],
+                }
+            )
+            eval_dict = final_report.model_dump()
+            eval_dict["round_num"] = int(state.get("round_num", 0))
+
+            # 현재까지의 최선 결과 갱신 (Graceful Degradation 대비)
+            best_score = float(state.get("best_score", -1.0))
+            best_draft = state.get("best_draft") or draft_dict
+            if final_report.overall_score >= best_score:
+                best_score = final_report.overall_score
+                best_draft = draft_dict
+
+            history = list(state.get("evaluation_history", []))
+            history.append(eval_dict)
+
+            # 종료 사유 미리 판정
+            stop_reason = ""
+            post_exceeded, post_reason = tracker.check_exceeded()
+            if final_report.passed:
+                stop_reason = "passed_rubric"
+            elif post_exceeded:
+                stop_reason = post_reason
+            elif int(state.get("round_num", 0)) >= config.max_rounds:
+                stop_reason = "max_rounds_reached"
+
+            updated: WorkflowState = {
+                **state,
+                "draft": draft_dict,
+                "best_draft": best_draft,
+                "best_score": best_score,
+                "evaluation": eval_dict,
+                "evaluation_history": history,
+                "stop_reason": stop_reason,
+                "steps": tracker.steps,
+                "input_tokens": tracker.input_tokens,
+                "output_tokens": tracker.output_tokens,
+                "estimated_cost_usd": tracker.estimated_cost_usd,
+            }
+            detail = (
+                f"Round {state.get('round_num', 0)} 점수={final_report.overall_score:.2f}/10 "
+                f"(통과={final_report.passed})"
+            )
+            updated = _record_and_checkpoint(
+                updated,
+                node_name="evaluate_quality",
+                latency_sec=time.perf_counter() - t0,
+                model=res.model,
+                in_tok=res.input_tokens,
+                out_tok=res.output_tokens,
+                delta_cost=delta_cost,
+                passed=final_report.passed,
+                detail=detail,
+            )
+            self._emit_progress(
+                node="evaluate_quality", phase="done", state=updated, detail=detail
+            )
+            return updated
+
+        # --------------------------------------------------------------
+        # Node 4-1: improve_draft (Bounded Evaluator-Optimizer 개선 순환)
+        # --------------------------------------------------------------
+        def improve_draft(state: WorkflowState) -> WorkflowState:
+            next_round = int(state.get("round_num", 0)) + 1
+            self._emit_progress(
+                node="improve_draft",
+                phase="start",
+                state={**state, "round_num": next_round},
+                detail=f"개선 라운드 {next_round}/{config.max_rounds}",
+            )
+            t0 = time.perf_counter()
+            tracker = _budget_from_state(state)
+            exceeded, reason = tracker.check_exceeded()
+            if exceeded:
+                updated = {**state, "stop_reason": reason}
+                return _record_and_checkpoint(
+                    updated,
+                    node_name="improve_draft",
+                    latency_sec=time.perf_counter() - t0,
+                    detail=f"예산 초과로 개선 중단({reason})",
+                )
+
+            route = config.get_route("improve")
+            sys_inst, usr_prompt = build_improve_prompt(
+                lecture_title=state["lecture_title"],
+                full_context=state.get("context_text", ""),
+                previous_draft=state.get("draft", {}),
+                evaluation=state.get("evaluation", {}),
+                num_questions=config.num_questions,
+                num_choices=config.num_choices,
+            )
+            res = client.generate_structured(
+                model=route.model_name,
+                thinking_level=route.thinking_level,
+                system_instruction=sys_inst,
+                user_prompt=usr_prompt,
+                response_schema=StudyGuideDraft,
+                temperature=0.2,
+                mock_context={
+                    "lecture_title": state["lecture_title"],
+                    "num_questions": config.num_questions,
+                    "num_choices": config.num_choices,
+                    "round_num": next_round,
+                    "section_concepts": state.get("section_concepts", []),
+                    "pages": state.get("pages", []),
+                },
+            )
+            delta_cost = tracker.record_usage(
+                model=res.model,
+                input_tokens=res.input_tokens,
+                output_tokens=res.output_tokens,
+                step_increment=1,
+            )
+
+            updated: WorkflowState = {
+                **state,
+                "draft": res.parsed.model_dump(),
+                "round_num": next_round,
+                "steps": tracker.steps,
+                "input_tokens": tracker.input_tokens,
+                "output_tokens": tracker.output_tokens,
+                "estimated_cost_usd": tracker.estimated_cost_usd,
+            }
+            detail = f"라운드 {next_round} 초안 개선 완료 (model={res.model})"
+            updated = _record_and_checkpoint(
+                updated,
+                node_name="improve_draft",
+                latency_sec=time.perf_counter() - t0,
+                model=res.model,
+                in_tok=res.input_tokens,
+                out_tok=res.output_tokens,
+                delta_cost=delta_cost,
+                detail=detail,
+            )
+            self._emit_progress(
+                node="improve_draft", phase="done", state=updated, detail=detail
+            )
+            return updated
+
+        # --------------------------------------------------------------
+        # Node 5: export_txt
+        # --------------------------------------------------------------
+        def export_txt(state: WorkflowState) -> WorkflowState:
+            self._emit_progress(node="export_txt", phase="start", state=state)
+            t0 = time.perf_counter()
+
+            # Graceful Degradation: 미통과·예산초과 시 최고 점수 초안(best_draft) 사용
+            chosen_dict = (
+                state.get("best_draft")
+                or state.get("draft")
+                or _build_fallback_draft(state, config)
+            )
+            draft_obj = StudyGuideDraft.model_validate(chosen_dict)
+
+            txt_content = render_study_guide_txt(
+                lecture_title=state["lecture_title"],
+                source_files=state.get("source_names", []),
+                draft=draft_obj,
+                run_id=state["run_id"],
+                context_strategy=state.get("context_strategy", "long_context"),
+            )
+            out_path = save_study_guide_txt(
+                lecture_title=state["lecture_title"],
+                run_id=state["run_id"],
+                txt_content=txt_content,
+            )
+
+            stop_reason = state.get("stop_reason") or "passed_rubric"
+            updated: WorkflowState = {
+                **state,
+                "draft": chosen_dict,
+                "output_txt": txt_content,
+                "output_path": str(out_path),
+                "stop_reason": stop_reason,
+            }
+            detail = f"UTF-8 TXT 저장 완료: {out_path.name} (stop_reason={stop_reason})"
+            updated = _record_and_checkpoint(
+                updated,
+                node_name="export_txt",
+                latency_sec=time.perf_counter() - t0,
+                passed=bool((state.get("evaluation") or {}).get("passed", False)),
+                detail=detail,
+                status="completed",
+            )
+            self._emit_progress(
+                node="export_txt", phase="done", state=updated, detail=detail
+            )
+            return updated
+
+        # --------------------------------------------------------------
+        # 조건부 엣지 라우터
+        # --------------------------------------------------------------
+        def route_entry(state: WorkflowState) -> str:
+            """체크포인트 재개(Resume) 시 마지막 완료 노드 다음 단계로 바로 분기한다."""
+            last = state.get("last_completed_node", "")
+            if last == "ingest_and_preprocess":
+                return "extract_key_concepts"
+            if last == "extract_key_concepts":
+                return "draft_summary_and_mcqs"
+            if last in ("draft_summary_and_mcqs", "improve_draft"):
+                return "evaluate_quality"
+            if last == "evaluate_quality":
+                return route_after_evaluation(state)
+            if last == "export_txt":
+                return "export_txt"
+            return "ingest_and_preprocess"
+
+        def route_after_evaluation(state: WorkflowState) -> str:
+            """Bounded Evaluator-Optimizer 조건부 엣지 (Hard Stop & Budget Guardrail 적용)."""
+            if state.get("stop_reason"):
+                return "export_txt"
+
+            eval_info = state.get("evaluation") or {}
+            if eval_info.get("passed"):
+                return "export_txt"
+
+            tracker = _budget_from_state(state)
+            exceeded, _ = tracker.check_exceeded()
+            if exceeded:
+                return "export_txt"
+
+            if int(state.get("round_num", 0)) >= config.max_rounds:
+                return "export_txt"
+
+            return "improve_draft"
+
+        def route_after_improve(state: WorkflowState) -> str:
+            if state.get("stop_reason"):
+                return "export_txt"
+            return "evaluate_quality"
+
+        builder = StateGraph(WorkflowState)
+        builder.add_node("ingest_and_preprocess", ingest_and_preprocess)
+        builder.add_node("extract_key_concepts", extract_key_concepts)
+        builder.add_node("draft_summary_and_mcqs", draft_summary_and_mcqs)
+        builder.add_node("evaluate_quality", evaluate_quality)
+        builder.add_node("improve_draft", improve_draft)
+        builder.add_node("export_txt", export_txt)
+
+        builder.add_conditional_edges(
+            START,
+            route_entry,
+            {
+                "ingest_and_preprocess": "ingest_and_preprocess",
+                "extract_key_concepts": "extract_key_concepts",
+                "draft_summary_and_mcqs": "draft_summary_and_mcqs",
+                "evaluate_quality": "evaluate_quality",
+                "improve_draft": "improve_draft",
+                "export_txt": "export_txt",
+            },
+        )
+        builder.add_edge("ingest_and_preprocess", "extract_key_concepts")
+        builder.add_edge("extract_key_concepts", "draft_summary_and_mcqs")
+        builder.add_edge("draft_summary_and_mcqs", "evaluate_quality")
+        builder.add_conditional_edges(
+            "evaluate_quality",
+            route_after_evaluation,
+            {
+                "export_txt": "export_txt",
+                "improve_draft": "improve_draft",
+            },
+        )
+        builder.add_conditional_edges(
+            "improve_draft",
+            route_after_improve,
+            {
+                "evaluate_quality": "evaluate_quality",
+                "export_txt": "export_txt",
+            },
+        )
+        builder.add_edge("export_txt", END)
+
+        return builder.compile()
+
+    def run(
+        self,
+        *,
+        lecture_title: str,
+        input_files: list[str | Path],
+        run_id: str | None = None,
+    ) -> WorkflowState:
+        """신규 워크플로우를 실행하고 최종 상태를 반환한다."""
+        active_run_id = run_id or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        obs_logger = RunObservabilityLogger(active_run_id)
+        graph = self._build_graph(obs_logger)
+
+        initial_state: WorkflowState = {
+            "run_id": active_run_id,
+            "lecture_title": lecture_title.strip() or "전공 강의 요약",
+            "input_files": [str(Path(p)) for p in input_files],
+            "source_names": [],
+            "pages": [],
+            "chunks": [],
+            "section_evidence": {},
+            "context_strategy": "",
+            "total_input_tokens": 0,
+            "context_text": "",
+            "section_concepts": [],
+            "draft": {},
+            "best_draft": {},
+            "best_score": -1.0,
+            "evaluation": {},
+            "evaluation_history": [],
+            "round_num": 0,
+            "steps": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "step_logs": [],
+            "output_txt": "",
+            "output_path": "",
+            "log_path": str(obs_logger.log_path),
+            "checkpoint_path": "",
+            "last_completed_node": "",
+            "stop_reason": "",
+            "error_message": "",
+        }
+        return graph.invoke(
+            initial_state,
+            config={"recursion_limit": self.config.recursion_limit},
+        )
+
+    def resume(self, run_id: str) -> WorkflowState:
+        """중단·저장된 체크포인트(run_id)를 로드해 다음 단계부터 이어서 실행한다."""
+        saved_state = self.checkpoints.load(run_id)
+        obs_logger = RunObservabilityLogger(run_id)
+        graph = self._build_graph(obs_logger)
+        return graph.invoke(
+            saved_state,
+            config={"recursion_limit": self.config.recursion_limit},
+        )
