@@ -78,7 +78,7 @@ def _init_session_state() -> None:
 def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
     """좌측 사이드바: 실행 모드, API 키, 출제 옵션, 모델 라우팅, 예산 가드레일, 체크포인트 재개."""
     with st.sidebar:
-        st.header("설정 및 가드레일 제어")
+        st.header("실행 설정")
 
         # 1) 실행 모드 토글
         mode_choice = st.radio(
@@ -193,34 +193,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
 
         st.divider()
 
-        # 5) 예산 가드레일 설정
-        st.subheader("예산 가드레일 (Budget Guardrail)")
-        max_rounds = st.number_input(
-            "최대 개선 라운드 (max_rounds)",
-            min_value=1,
-            max_value=5,
-            value=3,
-            step=1,
-        )
-        max_tokens = st.number_input(
-            "최대 누적 토큰 한도",
-            min_value=5_000,
-            max_value=1_000_000,
-            value=120_000,
-            step=5_000,
-        )
-        max_cost_usd = st.number_input(
-            "최대 예상 비용 한도 (USD)",
-            min_value=0.05,
-            max_value=20.0,
-            value=1.00,
-            step=0.10,
-            format="%.2f",
-        )
-
-        st.divider()
-
-        # 6) 체크포인트 재개 (Resume)
+        # 5) 체크포인트 재개 (Resume)
         st.subheader("체크포인트 재개 (Resume)")
         cp_manager = CheckpointManager()
         checkpoints = cp_manager.list_checkpoints()
@@ -255,9 +228,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str, str | None, bool]:
         standard_thinking=standard_thinking,  # type: ignore[arg-type]
         verifier_model=verifier_model,
         verifier_thinking=verifier_thinking,  # type: ignore[arg-type]
-        max_rounds=int(max_rounds),
-        max_tokens=int(max_tokens),
-        max_cost_usd=float(max_cost_usd),
+        # 예산 가드레일(max_rounds=3, max_tokens=120_000, max_cost_usd=1.00)은 PipelineConfig 기본값으로 자동 적용
     )
     return config, effective_api_key, resume_run_id, trigger_resume
 
