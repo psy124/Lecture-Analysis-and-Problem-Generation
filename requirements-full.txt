@@ -1,0 +1,3 @@
+# 선택 사항: 대용량 문서에서 로컬 Dense 임베딩 모델(KURE-v1 / bge-m3)을 직접 사용할 때만 추가 설치
+-r requirements.txt
+sentence-transformers>=3.2.0

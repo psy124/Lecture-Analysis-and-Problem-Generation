@@ -54,7 +54,10 @@ MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
 
 def get_env_api_key() -> str:
     """환경변수(.env 포함)에서 GEMINI_API_KEY를 안전하게 조회한다."""
-    return os.getenv("GEMINI_API_KEY", "").strip()
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if key in ("", "your_gemini_api_key_here", "YOUR_API_KEY"):
+        return ""
+    return key
 
 
 def ensure_workspace_dirs() -> None:

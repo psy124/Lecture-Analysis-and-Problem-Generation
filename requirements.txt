@@ -1,4 +1,4 @@
-# Core UI & Orchestration
+# Core UI & Orchestration (빠른 설치용 기본 패키지)
 streamlit>=1.40.0
 langgraph>=0.2.50
 pydantic>=2.9.0
@@ -12,10 +12,9 @@ pypdf>=5.1.0
 PyMuPDF>=1.24.10
 kiwipiepy>=0.18.0
 
-# Local Hybrid RAG (Dense + Sparse, no external vector DB)
+# Local Hybrid RAG (NumPy + BM25, 빠른 기본 실행)
 numpy>=1.26.4
 rank-bm25>=0.2.2
-sentence-transformers>=3.2.0
 
 # Testing
 pytest>=8.3.0
