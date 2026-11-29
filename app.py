@@ -278,16 +278,20 @@ def _execute_workflow_with_live_ui(
 
 
 def _render_tab_summary(draft: StudyGuideDraft) -> None:
-    """탭 1 — 요점정리: 전체 개관, 단원별 요점(출처 표기), 핵심 용어, 흔한 오개념."""
+    """탭 1 — 요점정리: 전체 개관, 강의 자료 요약 정리(출처 표기), 핵심 용어, 흔한 오개념."""
     st.subheader("전체 개관")
     st.info(draft.overview)
 
-    st.subheader("단원별 핵심 요점")
+    st.subheader("강의 자료 요약 정리")
     for idx, section in enumerate(draft.section_summaries, start=1):
         cit_text = ", ".join(c.format_tag() for c in section.citations)
         with st.expander(f"{idx}. {section.section_title}  {cit_text}", expanded=True):
-            for bullet in section.bullet_points:
-                st.markdown(f"- {bullet}")
+            if section.summary_paragraph.strip():
+                st.markdown(section.summary_paragraph.strip())
+            if section.bullet_points:
+                st.markdown("**세부 핵심 정리**")
+                for bullet in section.bullet_points:
+                    st.markdown(f"- {bullet}")
 
     st.subheader("시험 대비 핵심 용어 정리")
     glossary_rows = [

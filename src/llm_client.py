@@ -426,11 +426,16 @@ class GeminiStructuredClient:
             bullets = list(sec.get("summary_points", []))
             if not bullets:
                 bullets = [
-                    f"{sec.get('section_title', '단원')}의 핵심 원리 정리 {cits[0].format_tag()}"
+                    f"{sec.get('section_title', '핵심 주제')}의 핵심 원리 정리 {cits[0].format_tag()}"
                 ]
+            summary_para = (
+                f"이 부분에서는 '{sec.get('section_title', '핵심 주제')}'와 관련된 강의 자료의 핵심 개념과 원리를 다룬다. "
+                + " ".join(bullets[:3])
+            )
             section_summaries.append(
                 SectionSummary(
-                    section_title=sec.get("section_title", "핵심 단원"),
+                    section_title=sec.get("section_title", "핵심 주제"),
+                    summary_paragraph=summary_para,
                     bullet_points=bullets,
                     citations=cits,
                 )

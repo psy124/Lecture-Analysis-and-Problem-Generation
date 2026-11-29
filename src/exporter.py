@@ -54,8 +54,8 @@ def render_study_guide_txt(
     lines.append(DIVIDER_HEAVY)
     lines.append("")
 
-    # 2) 단원별 핵심 요점정리
-    lines.append("[1. 단원별 핵심 요점정리]")
+    # 2) 강의 자료 요약 정리
+    lines.append("[1. 강의 자료 요약 정리]")
     lines.append(DIVIDER_LIGHT)
     lines.append("■ 전체 개관")
     lines.append(f"  {draft.overview}")
@@ -65,6 +65,8 @@ def render_study_guide_txt(
         cit_tags = ", ".join(c.format_tag() for c in section.citations)
         header_suffix = f"  {cit_tags}" if cit_tags else ""
         lines.append(f"■ {idx}) {section.section_title}{header_suffix}")
+        if section.summary_paragraph.strip():
+            lines.append(f"  {section.summary_paragraph.strip()}")
         for bullet in section.bullet_points:
             lines.append(f"  - {bullet}")
         lines.append("")

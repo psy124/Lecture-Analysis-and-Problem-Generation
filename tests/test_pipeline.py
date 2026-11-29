@@ -168,7 +168,8 @@ def test_full_mock_workflow_end_to_end() -> None:
     out_path = Path(final_state["output_path"])
     assert out_path.exists()
     txt = out_path.read_text(encoding="utf-8")
-    assert "[1. 단원별 핵심 요점정리]" in txt
+    assert "[1. 강의 자료 요약 정리]" in txt
+    assert all(s.summary_paragraph.strip() for s in draft.section_summaries)
     assert "[2. 시험 대비 핵심 용어 정리]" in txt
     assert "[3. 객관식 예상문제 (자가 테스트용)]" in txt
     assert "[4. 정답 및 상세 해설]" in txt

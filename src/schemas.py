@@ -68,11 +68,15 @@ class SectionConceptResult(BaseModel):
 
 
 class SectionSummary(BaseModel):
-    """최종 요점정리의 단원별 요약."""
+    """강의 자료 흐름/주제별 핵심 요약 정리."""
 
-    section_title: str = Field(..., description="단원 또는 주제명")
+    section_title: str = Field(..., description="강의 내용 흐름에 따른 주제명")
+    summary_paragraph: str = Field(
+        default="",
+        description="해당 주제의 강의 자료 내용을 읽기 쉽게 풀어쓴 핵심 요약 문단 (3~5문장, 출처 [파일명, p.XX] 포함)",
+    )
     bullet_points: list[str] = Field(
-        ..., description="핵심 요약 항목 목록 (항목 끝 또는 본문에 출처 표기 포함)"
+        ..., description="반드시 기억해야 할 세부 핵심 정리·원리·공식·비교 포인트 목록 (출처 표기 포함)"
     )
     citations: list[Citation] = Field(default_factory=list)
 
