@@ -72,6 +72,7 @@ class WorkflowState(TypedDict, total=False):
     source_names: list[str]
 
     pages: list[dict[str, Any]]
+    preprocess_warnings: list[str]
     chunks: list[dict[str, Any]]
     section_evidence: dict[str, list[dict[str, Any]]]
     context_strategy: str
@@ -82,6 +83,7 @@ class WorkflowState(TypedDict, total=False):
     draft: dict[str, Any]
     best_draft: dict[str, Any]
     best_score: float
+    best_rank: list[Any]
 
     evaluation: dict[str, Any]
     evaluation_history: list[dict[str, Any]]
@@ -114,13 +116,48 @@ def _run_coroutine_safely(coro):
         return pool.submit(asyncio.run, coro).result()
 
 
+def _compute_draft_rank(
+    *,
+    passed: bool,
+    schema_valid: bool,
+    answer_distribution_ok: bool,
+    overall_score: float,
+) -> tuple[int, int, int, float]:
+    """초안 비교용 결정론적 우선순위 튜플 (통과 > 스키마 유효 > 정답 분포 균형 > 종합 점수)."""
+    return (
+        int(bool(passed)),
+        int(bool(schema_valid)),
+        int(bool(answer_distribution_ok)),
+        float(overall_score),
+    )
+
+
+def _extract_prev_best_rank(state: WorkflowState) -> tuple[int, int, int, float]:
+    """상태(또는 이전 체크포인트)에서 기존 최고 초안 순위 튜플을 복원한다."""
+    raw_rank = state.get("best_rank")
+    if isinstance(raw_rank, (list, tuple)) and len(raw_rank) == 4:
+        return (int(raw_rank[0]), int(raw_rank[1]), int(raw_rank[2]), float(raw_rank[3]))
+    history = state.get("evaluation_history") or []
+    if history:
+        return max(
+            _compute_draft_rank(
+                passed=bool(ev.get("passed", False)),
+                schema_valid=bool(ev.get("schema_valid", False)),
+                answer_distribution_ok=bool(ev.get("answer_distribution_ok", False)),
+                overall_score=float(ev.get("overall_score", -1.0)),
+            )
+            for ev in history
+        )
+    return (-1, -1, -1, -1.0)
+
+
 def run_programmatic_draft_checks(
     draft_dict: dict[str, Any],
     *,
     expected_num_questions: int,
     expected_num_choices: int,
 ) -> dict[str, Any]:
-    """Verifier LLM 호출 전 코드 수준에서 스키마·문항수·보기수·정답분포·출처를 결정론적으로 검사한다."""
+    """Verifier LLM 호출 전 코드 수준에서 스키마·문항수·ID유일성·보기수·정답분포·출처를 결정론적으로 검사한다."""
     issues: list[str] = []
     schema_valid = True
     try:
@@ -141,7 +178,12 @@ def run_programmatic_draft_checks(
             f"문항 수 불일치: 요구={expected_num_questions}문항, 실제={len(draft.mcqs)}문항"
         )
 
+    seen_ids: set[int] = set()
+    duplicate_ids: set[int] = set()
     for mcq in draft.mcqs:
+        if mcq.id in seen_ids:
+            duplicate_ids.add(mcq.id)
+        seen_ids.add(mcq.id)
         if len(mcq.choices) != expected_num_choices:
             schema_valid = False
             issues.append(
@@ -150,6 +192,24 @@ def run_programmatic_draft_checks(
         if not (1 <= mcq.answer_index <= len(mcq.choices)):
             schema_valid = False
             issues.append(f"문항 #{mcq.id} 정답 번호({mcq.answer_index})가 보기 범위를 초과함")
+        normalized_choices = [c.strip() for c in mcq.choices]
+        if any(not c for c in normalized_choices):
+            schema_valid = False
+            issues.append(f"문항 #{mcq.id}에 빈 보기가 포함되어 있음")
+        if len(set(normalized_choices)) != len(normalized_choices):
+            schema_valid = False
+            issues.append(f"문항 #{mcq.id}에 중복된 보기가 포함되어 있음")
+
+    if duplicate_ids:
+        schema_valid = False
+        issues.append(f"중복된 문항 ID 감지: {sorted(duplicate_ids)}")
+    expected_ids = list(range(1, len(draft.mcqs) + 1))
+    actual_ids = [mcq.id for mcq in draft.mcqs]
+    if actual_ids != expected_ids:
+        schema_valid = False
+        issues.append(
+            f"문항 ID가 1..{len(draft.mcqs)} 연속 번호가 아님: {actual_ids}"
+        )
 
     # 정답 번호 편향 검사
     answer_counts = Counter(mcq.answer_index for mcq in draft.mcqs)
@@ -314,6 +374,7 @@ class StudyGuideWorkflowRunner:
                 "total_tokens": state.get("input_tokens", 0) + state.get("output_tokens", 0),
                 "estimated_cost_usd": state.get("estimated_cost_usd", 0.0),
                 "stop_reason": state.get("stop_reason", ""),
+                "preprocess_warnings": state.get("preprocess_warnings", []),
                 "detail": detail,
             }
         )
@@ -382,7 +443,10 @@ class StudyGuideWorkflowRunner:
 
             # 최소 권한 원칙: workspace/inputs 화이트리스트 검증
             verified_paths = [resolve_input_path(p) for p in state["input_files"]]
-            pages: list[DocumentPage] = load_and_preprocess_files(verified_paths)
+            preprocess_warnings: list[str] = []
+            pages: list[DocumentPage] = load_and_preprocess_files(
+                verified_paths, warnings_out=preprocess_warnings
+            )
             strategy, total_tokens = decide_context_strategy(pages, config)
 
             chunks_dump: list[dict[str, Any]] = []
@@ -407,6 +471,7 @@ class StudyGuideWorkflowRunner:
                 **state,
                 "source_names": [p.name for p in verified_paths],
                 "pages": [p.model_dump() for p in pages],
+                "preprocess_warnings": preprocess_warnings,
                 "chunks": chunks_dump,
                 "section_evidence": sec_ev_dump,
                 "context_strategy": strategy,
@@ -417,7 +482,13 @@ class StudyGuideWorkflowRunner:
                 "output_tokens": tracker.output_tokens,
                 "estimated_cost_usd": tracker.estimated_cost_usd,
             }
-            detail = f"페이지 {len(pages)}개, 추정 입력 토큰 {total_tokens:,}, 전략={strategy}"
+            warn_note = (
+                f", 경고 {len(preprocess_warnings)}건" if preprocess_warnings else ""
+            )
+            detail = (
+                f"페이지 {len(pages)}개, 추정 입력 토큰 {total_tokens:,}, "
+                f"전략={strategy}{warn_note}"
+            )
             updated = _record_and_checkpoint(
                 updated,
                 node_name="ingest_and_preprocess",
@@ -605,7 +676,7 @@ class StudyGuideWorkflowRunner:
                 **state,
                 "draft": draft_dict,
                 "best_draft": state.get("best_draft") or draft_dict,
-                "best_score": float(state.get("best_score", 0.0)),
+                "best_score": float(state.get("best_score", -1.0)),
                 "steps": tracker.steps,
                 "input_tokens": tracker.input_tokens,
                 "output_tokens": tracker.output_tokens,
@@ -708,10 +779,19 @@ class StudyGuideWorkflowRunner:
             eval_dict = final_report.model_dump()
             eval_dict["round_num"] = int(state.get("round_num", 0))
 
-            # 현재까지의 최선 결과 갱신 (Graceful Degradation 대비)
+            # 현재까지의 최선 결과 갱신 (통과 > 스키마 유효 > 정답 분포 > 점수 순위 비교)
+            prev_best_rank = _extract_prev_best_rank(state)
+            current_rank = _compute_draft_rank(
+                passed=final_report.passed,
+                schema_valid=final_report.schema_valid,
+                answer_distribution_ok=final_report.answer_distribution_ok,
+                overall_score=final_report.overall_score,
+            )
             best_score = float(state.get("best_score", -1.0))
             best_draft = state.get("best_draft") or draft_dict
-            if final_report.overall_score >= best_score:
+            best_rank = list(prev_best_rank)
+            if current_rank >= prev_best_rank:
+                best_rank = list(current_rank)
                 best_score = final_report.overall_score
                 best_draft = draft_dict
 
@@ -733,6 +813,7 @@ class StudyGuideWorkflowRunner:
                 "draft": draft_dict,
                 "best_draft": best_draft,
                 "best_score": best_score,
+                "best_rank": best_rank,
                 "evaluation": eval_dict,
                 "evaluation_history": history,
                 "stop_reason": stop_reason,
@@ -869,7 +950,19 @@ class StudyGuideWorkflowRunner:
                 txt_content=txt_content,
             )
 
-            stop_reason = state.get("stop_reason") or "passed_rubric"
+            stop_reason = state.get("stop_reason") or ""
+            if not stop_reason:
+                eval_info = state.get("evaluation") or {}
+                if eval_info.get("passed"):
+                    stop_reason = "passed_rubric"
+                else:
+                    exceeded, budget_reason = _budget_from_state(state).check_exceeded()
+                    if exceeded:
+                        stop_reason = budget_reason
+                    elif int(state.get("round_num", 0)) >= config.max_rounds:
+                        stop_reason = "max_rounds_reached"
+                    else:
+                        stop_reason = "completed_unverified"
             updated: WorkflowState = {
                 **state,
                 "draft": chosen_dict,
@@ -994,6 +1087,7 @@ class StudyGuideWorkflowRunner:
             "input_files": [str(Path(p)) for p in input_files],
             "source_names": [],
             "pages": [],
+            "preprocess_warnings": [],
             "chunks": [],
             "section_evidence": {},
             "context_strategy": "",
@@ -1003,6 +1097,7 @@ class StudyGuideWorkflowRunner:
             "draft": {},
             "best_draft": {},
             "best_score": -1.0,
+            "best_rank": [-1, -1, -1, -1.0],
             "evaluation": {},
             "evaluation_history": [],
             "round_num": 0,

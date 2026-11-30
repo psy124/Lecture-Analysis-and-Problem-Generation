@@ -93,9 +93,9 @@ def render_study_guide_txt(
     lines.append("※ 아래 문항을 먼저 스스로 풀어본 뒤, 하단 [4. 정답 및 상세 해설]에서 채점하세요.")
     lines.append("")
 
-    for mcq in draft.mcqs:
+    for q_idx, mcq in enumerate(draft.mcqs, start=1):
         lines.append(
-            f"문제 {mcq.id:02d}. [{mcq.topic} | 난이도: {mcq.difficulty}] {mcq.question}"
+            f"문제 {q_idx:02d}. [{mcq.topic} | 난이도: {mcq.difficulty}] {mcq.question}"
         )
         for c_idx, choice_text in enumerate(mcq.choices):
             symbol = CHOICE_SYMBOLS[c_idx] if c_idx < len(CHOICE_SYMBOLS) else f"({c_idx + 1})"
@@ -107,22 +107,22 @@ def render_study_guide_txt(
     lines.append(DIVIDER_LIGHT)
     lines.append("■ 빠른 채점용 정답 표")
     answer_cells = [
-        f"{mcq.id:02d}번: {CHOICE_SYMBOLS[mcq.answer_index - 1] if 1 <= mcq.answer_index <= len(CHOICE_SYMBOLS) else mcq.answer_index}"
-        for mcq in draft.mcqs
+        f"{q_idx:02d}번: {CHOICE_SYMBOLS[mcq.answer_index - 1] if 1 <= mcq.answer_index <= len(CHOICE_SYMBOLS) else mcq.answer_index}"
+        for q_idx, mcq in enumerate(draft.mcqs, start=1)
     ]
     for row_start in range(0, len(answer_cells), 5):
         lines.append("  " + "   |   ".join(answer_cells[row_start : row_start + 5]))
     lines.append("")
 
     lines.append("■ 문항별 상세 해설 (정답 근거 · 오답 해설 · 출처)")
-    for mcq in draft.mcqs:
+    for q_idx, mcq in enumerate(draft.mcqs, start=1):
         sym = (
             CHOICE_SYMBOLS[mcq.answer_index - 1]
             if 1 <= mcq.answer_index <= len(CHOICE_SYMBOLS)
             else str(mcq.answer_index)
         )
         lines.append(
-            f"  [문제 {mcq.id:02d}] 정답: {sym} ({mcq.answer_index}번)  |  출처: {mcq.citation.format_tag()}"
+            f"  [문제 {q_idx:02d}] 정답: {sym} ({mcq.answer_index}번)  |  출처: {mcq.citation.format_tag()}"
         )
         lines.append(f"    - 주제/난이도: {mcq.topic} / {mcq.difficulty}")
         lines.append(f"    - 해설: {mcq.explanation}")
