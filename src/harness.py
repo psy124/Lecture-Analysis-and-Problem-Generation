@@ -8,11 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import src.config as app_config
 from src.config import (
-    CHECKPOINTS_DIR,
-    INPUTS_DIR,
-    LOGS_DIR,
-    OUTPUTS_DIR,
     PipelineConfig,
     ensure_workspace_dirs,
     estimate_cost_usd,
@@ -20,7 +17,27 @@ from src.config import (
 from src.schemas import StepLogEntry
 
 _SAFE_FILENAME_RE = re.compile(r"[^0-9A-Za-z가-힣._\- ]+")
-_SENSITIVE_KEYS = {"api_key", "gemini_api_key", "token", "secret", "password"}
+_FILE_EXT_RE = re.compile(r"^\.[A-Za-z][0-9A-Za-z]{0,9}$")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_SENSITIVE_KEYS = {
+    "api_key",
+    "gemini_api_key",
+    "openai_api_key",
+    "anthropic_api_key",
+    "openai_compatible_api_key",
+    "authorization",
+    "x-api-key",
+    "token",
+    "secret",
+    "password",
+}
 
 
 def utc_now_iso() -> str:
@@ -28,17 +45,81 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _avoid_windows_reserved_name(stem: str) -> str:
+    """Windows 예약 장치명(CON, PRN, AUX, NUL, COM1~9, LPT1~9) 충돌을 회피한다."""
+    base_token = stem.split(".", 1)[0].strip().upper()
+    if base_token in _WINDOWS_RESERVED_NAMES:
+        return f"file_{stem}"
+    return stem
+
+
 def sanitize_filename(name: str, default: str = "document") -> str:
-    """경로 순회(Path Traversal) 및 OS 금지 문자를 제거한 안전한 파일명을 반환한다."""
-    base = Path(name).name  # 디렉터리 성분 제거
+    """경로 순회(Path Traversal), OS 금지 문자, Windows 예약어를 제거하고 확장자를 보존한다."""
+    normalized = (name or "").replace("\\", "/")
+    base = Path(normalized).name  # 디렉터리 성분 제거
+
+    raw_suffix = Path(base).suffix
+    has_extension = bool(raw_suffix and _FILE_EXT_RE.fullmatch(raw_suffix))
+
+    if has_extension:
+        stem_raw = base[: -len(raw_suffix)]
+        clean_stem = _SAFE_FILENAME_RE.sub("_", stem_raw).strip(" ._")
+        clean_stem = clean_stem[:120].strip(" ._")
+        if not clean_stem:
+            default_base = Path(default.replace("\\", "/")).name
+            default_suffix = Path(default_base).suffix
+            fallback_stem = (
+                default_base[: -len(default_suffix)]
+                if default_suffix and _FILE_EXT_RE.fullmatch(default_suffix)
+                else default_base
+            )
+            clean_stem = (
+                _SAFE_FILENAME_RE.sub("_", fallback_stem).strip(" ._")[:120].strip(" ._")
+                or "document"
+            )
+        clean_stem = _avoid_windows_reserved_name(clean_stem)
+        return f"{clean_stem}{raw_suffix}"
+
     cleaned = _SAFE_FILENAME_RE.sub("_", base).strip(" ._")
-    return cleaned or default
+    cleaned = cleaned[:120].strip(" ._")
+    if not cleaned:
+        fallback_clean = (
+            _SAFE_FILENAME_RE.sub("_", Path(default.replace("\\", "/")).name)
+            .strip(" ._")[:120]
+            .strip(" ._")
+            or "document"
+        )
+        return _avoid_windows_reserved_name(fallback_clean)
+    return _avoid_windows_reserved_name(cleaned)
+
+
+_SECRET_QUERY_RE = re.compile(
+    r"([?&](?:key|api_key|apikey|token|access_token)=)[^&\s'\"]+",
+    re.IGNORECASE,
+)
+_SECRET_BEARER_RE = re.compile(r"(Bearer\s+)[^\s,'\";]+", re.IGNORECASE)
+_SECRET_KEY_TOKEN_RE = re.compile(
+    r"\b(?:AIza[0-9A-Za-z\-_]{10,}|sk-(?:ant-|or-|proj-)?[0-9A-Za-z\-_]{10,}|gsk_[0-9A-Za-z\-_]{10,})\b"
+)
+
+
+def redact_sensitive_text(text: str, extra_secrets: tuple[str, ...] | list[str] = ()) -> str:
+    """예외 메시지 등에서 API 키·Bearer 토큰·쿼리 파라미터 키를 마스킹한다."""
+    sanitized = str(text or "")
+    for secret in extra_secrets:
+        s = (secret or "").strip()
+        if len(s) >= 6:
+            sanitized = sanitized.replace(s, "***REDACTED***")
+    sanitized = _SECRET_QUERY_RE.sub(r"\1***REDACTED***", sanitized)
+    sanitized = _SECRET_BEARER_RE.sub(r"\1***REDACTED***", sanitized)
+    sanitized = _SECRET_KEY_TOKEN_RE.sub("***REDACTED***", sanitized)
+    return sanitized
 
 
 def resolve_input_path(target_path: str | Path) -> Path:
     """최소 권한 원칙: workspace/inputs 내부 경로만 읽기 허용(화이트리스트 검증)."""
-    ensure_workspace_dirs()
-    allowed_root = INPUTS_DIR.resolve()
+    app_config.INPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    allowed_root = app_config.INPUTS_DIR.resolve()
     candidate = Path(target_path).resolve()
     try:
         candidate.relative_to(allowed_root)
@@ -51,26 +132,56 @@ def resolve_input_path(target_path: str | Path) -> Path:
     return candidate
 
 
-def save_uploaded_input(run_id: str, filename: str, data: bytes) -> Path:
-    """업로드된 파일을 workspace/inputs/<run_id>/ 하위에 안전하게 저장하고 검증된 경로를 반환한다."""
-    ensure_workspace_dirs()
+def save_uploaded_input(
+    run_id: str,
+    filename: str,
+    data: bytes,
+    *,
+    max_file_bytes: int | None = None,
+) -> Path:
+    """업로드된 파일을 workspace/inputs/<run_id>/ 하위에 충돌 없이 안전하게 저장한다."""
+    limit_bytes = (
+        max_file_bytes
+        if max_file_bytes is not None
+        else app_config.MAX_UPLOAD_FILE_SIZE_MB * 1024 * 1024
+    )
+    if limit_bytes > 0 and len(data) > limit_bytes:
+        limit_mb = round(limit_bytes / (1024 * 1024), 2)
+        actual_mb = round(len(data) / (1024 * 1024), 2)
+        raise ValueError(
+            f"업로드 파일 '{filename}' 크기({actual_mb}MB)가 허용 상한({limit_mb}MB)을 초과했습니다."
+        )
+
+    app_config.INPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    allowed_root = app_config.INPUTS_DIR.resolve()
     safe_run_id = sanitize_filename(run_id, default="run")
     safe_name = sanitize_filename(filename, default="upload.txt")
-    run_input_dir = (INPUTS_DIR / safe_run_id).resolve()
+    run_input_dir = (allowed_root / safe_run_id).resolve()
 
     # 디렉터리 탈출 방지
-    run_input_dir.relative_to(INPUTS_DIR.resolve())
+    run_input_dir.relative_to(allowed_root)
     run_input_dir.mkdir(parents=True, exist_ok=True)
 
     target = (run_input_dir / safe_name).resolve()
-    target.relative_to(INPUTS_DIR.resolve())
+    if target.exists():
+        stem = target.stem
+        suffix = target.suffix
+        counter = 1
+        while True:
+            candidate = (run_input_dir / f"{stem}_{counter}{suffix}").resolve()
+            if not candidate.exists():
+                target = candidate
+                break
+            counter += 1
+
+    target.relative_to(allowed_root)
     target.write_bytes(data)
     return resolve_input_path(target)
 
 
 def resolve_output_txt_path(filename: str) -> Path:
     """최소 권한 원칙: workspace/outputs 내부의 .txt 파일만 쓰기 허용(화이트리스트 검증)."""
-    ensure_workspace_dirs()
+    app_config.OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
     raw_path = Path(filename)
     if raw_path.is_absolute() or ".." in raw_path.parts or len(raw_path.parts) > 1:
         raise PermissionError(
@@ -83,7 +194,7 @@ def resolve_output_txt_path(filename: str) -> Path:
             f"보안 정책 위반: workspace/outputs에는 .txt 파일만 기록할 수 있습니다 ({safe_name})."
         )
 
-    allowed_root = OUTPUTS_DIR.resolve()
+    allowed_root = app_config.OUTPUTS_DIR.resolve()
     candidate = (allowed_root / safe_name).resolve()
     try:
         candidate.relative_to(allowed_root)
@@ -154,8 +265,9 @@ class CheckpointManager:
     """단계별 중간 상태를 JSON 파일로 저장하고 중단된 run_id를 재개(Resume)한다."""
 
     def __init__(self, checkpoints_dir: Path | None = None) -> None:
-        ensure_workspace_dirs()
-        self.checkpoints_dir = (checkpoints_dir or CHECKPOINTS_DIR).resolve()
+        if checkpoints_dir is None:
+            ensure_workspace_dirs()
+        self.checkpoints_dir = (checkpoints_dir or app_config.CHECKPOINTS_DIR).resolve()
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
     def _checkpoint_path(self, run_id: str) -> Path:
@@ -222,9 +334,10 @@ class RunObservabilityLogger:
     """실행별 단계 latency, 토큰, 비용, 평가 통과 여부, stop_reason을 JSONL로 기록한다."""
 
     def __init__(self, run_id: str, logs_dir: Path | None = None) -> None:
-        ensure_workspace_dirs()
+        if logs_dir is None:
+            ensure_workspace_dirs()
         self.run_id = sanitize_filename(run_id, default="run")
-        self.logs_dir = (logs_dir or LOGS_DIR).resolve()
+        self.logs_dir = (logs_dir or app_config.LOGS_DIR).resolve()
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = (self.logs_dir / f"{self.run_id}.jsonl").resolve()
         self.log_path.relative_to(self.logs_dir)
