@@ -646,7 +646,7 @@ def main() -> None:
     with st.container(border=True):
         lecture_title = st.text_input(
             "강의명",
-            value="운영체제 중간고사 핵심 정리",
+            value="",
             placeholder="예: 데이터베이스 시스템 1~6주차",
         )
         uploaded_files = st.file_uploader(
