@@ -7,16 +7,31 @@ import unicodedata
 from pathlib import Path
 from typing import Iterable
 
+import src.config as app_config
 from src.schemas import DocumentPage
 
 # 제어문자 제거용 패턴 (\n=0x0A, \t=0x09는 유지하고 깨진 제어문자만 제거)
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 # 3회 이상 연속 줄바꿈 정리 패턴
 _EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
-# 마크다운 및 강의 자료 단원/주차 헤더 감지 패턴
+# 마크다운 및 강의 자료 단원/주차/파트 헤더 감지 패턴
 _MD_HEADER_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 _SECTION_HEADING_RE = re.compile(
-    r"^(?:제\s*\d+\s*[장절편부]|\d+\s*주차|Chapter\s+\d+|Unit\s+\d+|Section\s+\d+|Week\s+\d+|\d+\.\s+[^\d]).{1,80}$",
+    r"^(?:"
+    r"제\s*\d+\s*[장절편부]"
+    r"|\d+\s*[장절편부](?:[\s.\-:]|$)"
+    r"|\d+\s*주차(?:[\s.\-:]|$)"
+    r"|(?:Chapter|Unit|Section|Week|Part)\s*\d+(?:[\s.\-:·]|(?=[가-힣A-Za-z])|$)"
+    r"|\d+\.\s+[^\d]"
+    r").{0,80}$",
+    re.IGNORECASE,
+)
+_STRUCTURAL_PREFIX_RE = re.compile(
+    r"^(?:(?:제\s*)?(\d+)\s*([장절편부]|주차)|(Chapter|Unit|Section|Week|Part)\s*(\d+))",
+    re.IGNORECASE,
+)
+_ATTACHED_HEADING_SPACE_RE = re.compile(
+    r"^((?:Chapter|Unit|Section|Week|Part)\s*\d+)([가-힣A-Za-z])",
     re.IGNORECASE,
 )
 # 영문/수식 기반 전공 용어(예: TCP/IP, O(n log n), B-Tree, RRF 등) 보존용 보조 패턴
@@ -143,8 +158,21 @@ def extract_keywords(text: str, max_keywords: int = 40) -> list[str]:
     return keywords[:max_keywords]
 
 
+def _extract_heading_key(title: str) -> tuple[str, int] | None:
+    """'PART 1', '1장', 'Week 02' 같은 반복 슬라이드 배너의 구조 키를 추출한다."""
+    match = _STRUCTURAL_PREFIX_RE.match((title or "").strip())
+    if not match:
+        return None
+    if match.group(1) is not None and match.group(2) is not None:
+        return (match.group(2).lower(), int(match.group(1)))
+    if match.group(3) is not None and match.group(4) is not None:
+        return (match.group(3).lower(), int(match.group(4)))
+    return None
+
+
 def _detect_section_title(text: str, fallback: str) -> str:
-    """페이지 첫 몇 줄에서 단원/주차/챕터 헤더를 탐지한다."""
+    """페이지 첫 몇 줄에서 단원/주차/챕터/파트 헤더를 탐지한다."""
+    prev_key = _extract_heading_key(fallback)
     for line in text.splitlines()[:8]:
         stripped = line.strip()
         if not stripped:
@@ -153,44 +181,121 @@ def _detect_section_title(text: str, fallback: str) -> str:
         if md_match:
             return md_match.group(2).strip()
         if _SECTION_HEADING_RE.match(stripped):
-            return stripped
+            new_key = _extract_heading_key(stripped)
+            if new_key is not None and prev_key is not None and new_key == prev_key:
+                # 같은 PART/Chapter/Week 번호의 반복 배너는 최초 단원명을 유지
+                return fallback
+            return _ATTACHED_HEADING_SPACE_RE.sub(r"\1 \2", stripped)
     return fallback
 
 
-def _read_pdf_pages(file_path: Path) -> list[tuple[int, str]]:
-    """PDF 파일을 페이지 단위 (1-indexed page, raw_text) 리스트로 읽는다.
-
-    pypdf를 우선 사용하고, 텍스트 추출 실패 시 PyMuPDF(fitz)로 폴백한다.
-    """
+def _read_pdf_pages_with_stats(
+    file_path: Path,
+    *,
+    max_pdf_pages: int | None = None,
+) -> tuple[list[tuple[int, str]], dict[str, int]]:
+    """PDF 파일을 PyMuPDF 우선 + 빈 페이지별 pypdf 폴백으로 읽고 추출 통계를 반환한다."""
+    page_limit = max_pdf_pages if max_pdf_pages is not None else app_config.MAX_PDF_PAGES
     pages: list[tuple[int, str]] = []
+    stats = {
+        "total_pages": 0,
+        "empty_pages": 0,
+        "image_only_pages": 0,
+        "pypdf_fallback_pages": 0,
+    }
+    pymupdf_error: Exception | None = None
     pypdf_error: Exception | None = None
 
+    try:
+        import pymupdf  # type: ignore
+
+        empty_indices: list[int] = []
+        image_empty_indices: set[int] = set()
+        with pymupdf.open(str(file_path)) as doc:
+            total_pages = len(doc)
+            if page_limit > 0 and total_pages > page_limit:
+                raise ValueError(
+                    f"PDF 페이지 수가 허용 상한({page_limit}페이지)을 초과했습니다: "
+                    f"{file_path.name} ({total_pages}페이지)"
+                )
+            stats["total_pages"] = total_pages
+            for idx, page in enumerate(doc, start=1):
+                text = page.get_text("text") or ""
+                pages.append((idx, text))
+                if not minimal_clean_text(text):
+                    empty_indices.append(idx)
+                    try:
+                        if page.get_images(full=False):
+                            image_empty_indices.add(idx)
+                    except Exception:
+                        pass
+
+        # PyMuPDF에서 텍스트가 비어 있던 페이지만 pypdf로 페이지 단위 보완
+        if empty_indices:
+            try:
+                from pypdf import PdfReader  # type: ignore
+
+                reader = PdfReader(str(file_path))
+                for idx in empty_indices:
+                    if idx - 1 < len(reader.pages):
+                        fb_text = reader.pages[idx - 1].extract_text() or ""
+                        if minimal_clean_text(fb_text):
+                            pages[idx - 1] = (idx, fb_text)
+                            stats["pypdf_fallback_pages"] += 1
+                            image_empty_indices.discard(idx)
+            except Exception as exc:
+                pypdf_error = exc
+
+        stats["empty_pages"] = sum(1 for _, t in pages if not minimal_clean_text(t))
+        stats["image_only_pages"] = len(image_empty_indices)
+        return pages, stats
+    except ValueError:
+        raise
+    except Exception as exc:
+        pymupdf_error = exc
+
+    # PyMuPDF 미설치/실패 시 pypdf 전체 폴백
     try:
         from pypdf import PdfReader  # type: ignore
 
         reader = PdfReader(str(file_path))
+        total_pages = len(reader.pages)
+        if page_limit > 0 and total_pages > page_limit:
+            raise ValueError(
+                f"PDF 페이지 수가 허용 상한({page_limit}페이지)을 초과했습니다: "
+                f"{file_path.name} ({total_pages}페이지)"
+            )
+        stats["total_pages"] = total_pages
+        pages = []
+        image_only_count = 0
         for idx, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
             pages.append((idx, text))
-        if any(text.strip() for _, text in pages):
-            return pages
+            if not minimal_clean_text(text):
+                try:
+                    if list(getattr(page, "images", [])):
+                        image_only_count += 1
+                except Exception:
+                    pass
+        stats["empty_pages"] = sum(1 for _, t in pages if not minimal_clean_text(t))
+        stats["image_only_pages"] = image_only_count
+        return pages, stats
+    except ValueError:
+        raise
     except Exception as exc:
         pypdf_error = exc
-
-    try:
-        import fitz  # type: ignore
-
-        pages = []
-        with fitz.open(str(file_path)) as doc:
-            for idx, page in enumerate(doc, start=1):
-                pages.append((idx, page.get_text("text") or ""))
-        return pages
-    except Exception as fitz_exc:
-        if pages:
-            return pages
         raise RuntimeError(
-            f"PDF 파싱 실패({file_path.name}): pypdf={pypdf_error}, PyMuPDF={fitz_exc}"
-        ) from fitz_exc
+            f"PDF 파싱 실패({file_path.name}): PyMuPDF={pymupdf_error}, pypdf={pypdf_error}"
+        ) from exc
+
+
+def _read_pdf_pages(file_path: Path, *, max_pdf_pages: int | None = None) -> list[tuple[int, str]]:
+    """PDF 파일을 페이지 단위 (1-indexed page, raw_text) 리스트로 읽는다.
+
+    PyMuPDF(pymupdf)를 우선 사용하고, 빈 페이지 또는 실패 시 pypdf로 폴백한다.
+    """
+    pages, _ = _read_pdf_pages_with_stats(file_path, max_pdf_pages=max_pdf_pages)
+    return pages
 
 
 def _read_markdown_sections(file_path: Path) -> list[tuple[int, str, str]]:
@@ -257,21 +362,50 @@ def _read_txt_pages(file_path: Path) -> list[tuple[int, str, str]]:
     return pages or [(1, file_path.stem, raw)]
 
 
-def load_and_preprocess_files(file_paths: Iterable[Path]) -> list[DocumentPage]:
+def load_and_preprocess_files(
+    file_paths: Iterable[Path],
+    *,
+    warnings_out: list[str] | None = None,
+    max_pdf_pages: int | None = None,
+) -> list[DocumentPage]:
     """여러 강의 자료 파일(.pdf, .txt, .md)을 로드하고 전처리된 DocumentPage 리스트를 반환한다."""
     document_pages: list[DocumentPage] = []
+    scanned_full_pdfs: list[str] = []
+    total_pdf_limit = max_pdf_pages if max_pdf_pages is not None else app_config.MAX_PDF_PAGES
+    cumulative_pdf_pages = 0
 
     for path in file_paths:
         suffix = path.suffix.lower()
         source_name = path.name
 
         if suffix == ".pdf":
-            raw_pages = _read_pdf_pages(path)
+            if total_pdf_limit > 0 and cumulative_pdf_pages >= total_pdf_limit:
+                raise ValueError(
+                    f"전체 업로드 PDF의 누적 페이지 수가 허용 상한({total_pdf_limit}페이지)을 초과했습니다 ({source_name})."
+                )
+            remaining_limit = (
+                total_pdf_limit - cumulative_pdf_pages
+                if total_pdf_limit > 0
+                else 0
+            )
+            try:
+                raw_pages, pdf_stats = _read_pdf_pages_with_stats(
+                    path, max_pdf_pages=remaining_limit
+                )
+            except ValueError as exc:
+                if cumulative_pdf_pages > 0 and "허용 상한" in str(exc):
+                    raise ValueError(
+                        f"전체 업로드 PDF의 누적 페이지 수가 허용 상한({total_pdf_limit}페이지)을 초과했습니다 ({source_name})."
+                    ) from exc
+                raise
+            cumulative_pdf_pages += pdf_stats.get("total_pages", len(raw_pages))
             current_section = path.stem
+            extracted_count = 0
             for page_no, raw_text in raw_pages:
                 clean_text = minimal_clean_text(raw_text)
                 if not clean_text:
                     continue
+                extracted_count += 1
                 current_section = _detect_section_title(clean_text, current_section)
                 document_pages.append(
                     DocumentPage(
@@ -285,6 +419,31 @@ def load_and_preprocess_files(file_paths: Iterable[Path]) -> list[DocumentPage]:
                         token_count=estimate_tokens(clean_text),
                     )
                 )
+
+            total_pdf_pages = pdf_stats.get("total_pages", len(raw_pages))
+            empty_pdf_pages = max(0, total_pdf_pages - extracted_count)
+            image_only_pages = pdf_stats.get("image_only_pages", 0)
+            if total_pdf_pages > 0 and extracted_count == 0:
+                scanned_full_pdfs.append(source_name)
+                if warnings_out is not None:
+                    warnings_out.append(
+                        f"'{source_name}'({total_pdf_pages}페이지)에서 추출 가능한 텍스트를 찾지 못했습니다. "
+                        f"텍스트 레이어가 없는 이미지 전용 스캔 PDF일 가능성이 높으며, 현재 버전은 OCR을 지원하지 않습니다."
+                    )
+            elif total_pdf_pages > 0 and (
+                image_only_pages > 0
+                or (empty_pdf_pages >= 3 and (empty_pdf_pages / total_pdf_pages) >= 0.3)
+            ):
+                if warnings_out is not None:
+                    img_note = (
+                        f" (이미지 전용 추정 {image_only_pages}페이지)"
+                        if image_only_pages > 0
+                        else ""
+                    )
+                    warnings_out.append(
+                        f"'{source_name}'의 총 {total_pdf_pages}페이지 중 {empty_pdf_pages}페이지{img_note}에서 "
+                        f"텍스트가 추출되지 않았습니다. 스캔/이미지 슬라이드는 현재 OCR을 지원하지 않아 요약·출제에서 제외됩니다."
+                    )
         elif suffix == ".md":
             for page_no, section_title, raw_text in _read_markdown_sections(path):
                 clean_text = minimal_clean_text(raw_text)
@@ -325,6 +484,12 @@ def load_and_preprocess_files(file_paths: Iterable[Path]) -> list[DocumentPage]:
             )
 
     if not document_pages:
+        if scanned_full_pdfs:
+            raise ValueError(
+                f"업로드된 PDF({', '.join(scanned_full_pdfs)})에서 텍스트를 추출하지 못했습니다. "
+                f"텍스트 레이어가 없는 이미지 전용 스캔 PDF일 가능성이 높습니다. "
+                f"현재 버전은 OCR을 지원하지 않으므로 텍스트 선택이 가능한 PDF 또는 TXT/MD 파일로 변환해 업로드해 주세요."
+            )
         raise ValueError("업로드된 파일에서 추출 가능한 텍스트를 찾지 못했습니다.")
 
     return document_pages
