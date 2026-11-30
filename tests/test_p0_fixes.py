@@ -716,12 +716,12 @@ def test_apptest_sidebar_isolates_api_keys_and_compatible_presets() -> None:
     assert deepseek_select.value == "deepseek-chat"
     assert "openrouter/custom-only-model" not in deepseek_select.options
 
-    # Ollama (로컬) 프리셋으로 전환 -> 모델이 qwen2.5:14b로 변경
+    # Ollama (로컬) 프리셋으로 전환 -> 모델이 qwen2.5:7b로 변경
     at.sidebar.selectbox(key="compat_preset_name").set_value("Ollama (로컬)").run(timeout=15)
     assert not at.exception
     ollama_url = "http://localhost:11434/v1"
     ollama_scope = f"openai_compatible_Ollama (로컬)_{ollama_url}"
-    assert at.sidebar.selectbox(key=f"light_model_{ollama_scope}").value == "qwen2.5:14b"
+    assert at.sidebar.selectbox(key=f"light_model_{ollama_scope}").value == "qwen2.5:7b"
 
 
 # ======================================================================
@@ -1045,3 +1045,44 @@ def test_apptest_requires_lecture_title_before_generation() -> None:
     assert not at.exception
     assert at.session_state["last_result"] is not None
     assert at.session_state["last_result"]["lecture_title"] == "운영체제 1~3장"
+
+
+def test_apptest_local_ai_model_mode() -> None:
+    """로컬 AI 모델 모드 전환, 런타임 프리셋, 모델 동기화, 비루프백 차단을 검증한다."""
+    at = AppTest.from_file(str(PROJECT_ROOT / "app.py"))
+    at.run(timeout=15)
+    assert not at.exception
+
+    # 로컬 AI 모델 모드로 전환
+    at.sidebar.radio[0].set_value("로컬 AI 모델 모드").run(timeout=15)
+    assert not at.exception
+
+    # API 키 입력칸이 노출되지 않고 로컬 전용 설정(Ollama 기본, qwen2.5:7b)이 표시됨
+    assert not any("API_KEY" in t.label for t in at.sidebar.text_input)
+    assert at.sidebar.selectbox(key="local_runtime_preset").value == "Ollama (기본)"
+    ollama_url = "http://localhost:11434/v1"
+    assert at.sidebar.text_input(key="local_base_url_Ollama (기본)").value == ollama_url
+    assert at.sidebar.selectbox(key=f"local_primary_model_Ollama (기본)_{ollama_url}").value == "qwen2.5:7b"
+    assert any("로컬 AI 모델 모드" in info.value and "qwen2.5:7b" in info.value for info in at.info)
+
+    # 로컬 모델 변경 시 단계별 기본 모델과 상단 배너가 함께 동기화됨
+    at.sidebar.selectbox(key=f"local_primary_model_Ollama (기본)_{ollama_url}").set_value("gemma3:12b").run(timeout=15)
+    assert not at.exception
+    assert any("gemma3:12b" in info.value for info in at.info)
+
+    # LM Studio 런타임 전환 시 Base URL이 1234 포트로 변경됨
+    at.sidebar.selectbox(key="local_runtime_preset").set_value("LM Studio").run(timeout=15)
+    assert not at.exception
+    assert at.sidebar.text_input(key="local_base_url_LM Studio").value == "http://localhost:1234/v1"
+
+    # 로컬 모드에서 외부 URL 입력 시 경고 및 실행 차단
+    at.sidebar.text_input(key="local_base_url_LM Studio").set_value("https://example.com/v1").run(timeout=15)
+    assert any("localhost" in w.value for w in at.sidebar.warning)
+
+    title_input = next(t for t in at.text_input if "강의명" in t.label)
+    title_input.set_value("네트워크 1장")
+    run_btn = next(b for b in at.button if "요점정리 및 예상문제 생성" in b.label)
+    run_btn.click().run(timeout=15)
+    assert not at.exception
+    assert at.session_state["last_result"] is None
+    assert any("localhost" in e.value for e in at.error)

@@ -75,9 +75,23 @@ OPENAI_COMPATIBLE_PRESETS: dict[str, tuple[str, str]] = {
     "DeepSeek": ("https://api.deepseek.com/v1", "deepseek-chat"),
     "Groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
     "Upstage Solar": ("https://api.upstage.ai/v1/solar", "solar-pro2"),
-    "Ollama (로컬)": ("http://localhost:11434/v1", "qwen2.5:14b"),
+    "Ollama (로컬)": ("http://localhost:11434/v1", "qwen2.5:7b"),
     "직접 입력": ("", ""),
 }
+
+LOCAL_LLM_PRESETS: dict[str, tuple[str, str]] = {
+    "Ollama (기본)": ("http://localhost:11434/v1", "qwen2.5:7b"),
+    "LM Studio": ("http://localhost:1234/v1", "qwen2.5:7b"),
+    "직접 입력": ("http://localhost:11434/v1", "qwen2.5:7b"),
+}
+
+LOCAL_RECOMMENDED_MODELS: list[str] = [
+    "qwen2.5:7b",
+    "qwen2.5:14b",
+    "gemma3:12b",
+    "exaone3.5:7.8b",
+    "qwen3:8b",
+]
 
 # 제공사별 지원 모델 프리셋
 AVAILABLE_GEMINI_MODELS: list[str] = [
@@ -108,6 +122,7 @@ PROVIDER_MODELS: dict[ProviderName, list[str]] = {
         "deepseek-chat",
         "llama-3.3-70b-versatile",
         "solar-pro2",
+        "qwen2.5:7b",
         "qwen2.5:14b",
     ],
 }
@@ -156,7 +171,11 @@ MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     # OpenAI-Compatible / Local
     "deepseek-chat": (0.27, 1.10),
     "llama-3.3-70b-versatile": (0.59, 0.79),
+    "qwen2.5:7b": (0.00, 0.00),
     "qwen2.5:14b": (0.00, 0.00),
+    "gemma3:12b": (0.00, 0.00),
+    "exaone3.5:7.8b": (0.00, 0.00),
+    "qwen3:8b": (0.00, 0.00),
     "mock-gemini": (0.00, 0.00),
 }
 

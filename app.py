@@ -10,6 +10,8 @@ from typing import Any
 import streamlit as st
 
 from src.config import (
+    LOCAL_LLM_PRESETS,
+    LOCAL_RECOMMENDED_MODELS,
     MAX_TOTAL_UPLOAD_SIZE_MB,
     MAX_UPLOAD_FILE_SIZE_MB,
     OPENAI_COMPATIBLE_PRESETS,
@@ -92,98 +94,181 @@ def _init_session_state() -> None:
             st.session_state[key] = val
 
 
-def _render_sidebar() -> tuple[PipelineConfig, str]:
-    """좌측 사이드바: 실행 모드, AI 제공사 선택 및 API 키, 출제 옵션, 모델 라우팅."""
+def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
+    """좌측 사이드바: 실행 모드(Mock/로컬/API), 모델·API 키 설정, 출제 옵션, 모델 라우팅."""
     with st.sidebar:
         st.header("실행 설정")
 
         # 1) 실행 모드 토글
         mode_choice = st.radio(
             "실행 모드",
-            options=["Mock 테스트 모드", "실제 AI API 모드"],
+            options=["Mock 테스트 모드", "로컬 AI 모델 모드", "실제 AI API 모드"],
             index=0,
-            help="Mock 테스트 모드는 API 키 없이 전체 LangGraph 파이프라인과 UI를 즉시 검증합니다.",
+            help=(
+                "Mock 테스트 모드: API·로컬 모델 없이 전체 LangGraph 파이프라인과 UI를 즉시 검증합니다.\n"
+                "로컬 AI 모델 모드: API 키 없이 내 PC의 Ollama / LM Studio 로컬 모델로 실행합니다.\n"
+                "실제 AI API 모드: Gemini / OpenAI / Claude / OpenAI 호환 API로 실행합니다."
+            ),
         )
         mock_mode = mode_choice == "Mock 테스트 모드"
+        local_mode = mode_choice == "로컬 AI 모델 모드"
 
-        # 2) AI 제공사 선택 및 API 키 입력 (.env 자동 로드 + 마스킹 입력, 세션 메모리 전용)
-        st.subheader("AI 제공사 & API 키")
-        provider_keys: list[ProviderName] = [
-            "gemini",
-            "openai",
-            "anthropic",
-            "openai_compatible",
-        ]
-        provider: ProviderName = st.selectbox(
-            "AI 제공사 (Provider)",
-            options=provider_keys,
-            index=0,
-            format_func=lambda p: PROVIDER_LABELS[p],
-            disabled=mock_mode,
-        )
-
-        env_var_name = PROVIDER_ENV_KEYS[provider]
-        env_key = get_env_api_key(provider)
         preset_name = ""
         base_url = ""
         preset_default_model = ""
+        effective_api_key = ""
+        local_model_cache_key = ""
+        local_selected_model = ""
 
-        if provider == "openai_compatible":
+        if local_mode:
+            # 2-A) 로컬 AI 모델 전용 설정 (API 키 불필요)
+            st.subheader("로컬 AI 서버 & 모델")
+            st.caption("API 키 없이 내 PC의 로컬 AI 서버(Ollama / LM Studio)로 오프라인 실행합니다.")
+            provider: ProviderName = "openai_compatible"
             preset_name = st.selectbox(
-                "호환 서비스 프리셋",
-                options=list(OPENAI_COMPATIBLE_PRESETS.keys()),
+                "로컬 런타임",
+                options=list(LOCAL_LLM_PRESETS.keys()),
                 index=0,
-                key="compat_preset_name",
-                disabled=mock_mode,
+                key="local_runtime_preset",
             )
-            preset_url, preset_default_model = OPENAI_COMPATIBLE_PRESETS[preset_name]
+            preset_url, preset_default_model = LOCAL_LLM_PRESETS[preset_name]
             base_url = st.text_input(
-                "Base URL",
-                value=preset_url or get_env_base_url(),
-                key=f"compat_base_url_{preset_name}",
-                placeholder="https://openrouter.ai/api/v1",
-                disabled=mock_mode,
+                "로컬 서버 URL",
+                value=preset_url,
+                key=f"local_base_url_{preset_name}",
+                placeholder="http://localhost:11434/v1",
             ).strip()
-            if not mock_mode and is_external_deployment() and is_loopback_base_url(base_url):
+
+            if is_external_deployment() and is_loopback_base_url(base_url):
                 st.warning(
                     "외부 네트워크 배포 모드(`EXTERNAL_DEPLOYMENT=true`)에서는 보안(SSRF 차단)을 위해 "
-                    "로컬(localhost/127.0.0.1/::1) Base URL 호출이 차단됩니다."
+                    "로컬(localhost/127.0.0.1/::1) 서버 호출이 차단됩니다."
                 )
-
-        placeholder_map: dict[ProviderName, str] = {
-            "gemini": "AIza... (세션 메모리에만 유지)",
-            "openai": "sk-... (세션 메모리에만 유지)",
-            "anthropic": "sk-ant-... (세션 메모리에만 유지)",
-            "openai_compatible": "API 키 입력 (로컬 Ollama는 비워둬도 됨)",
-        }
-        if env_key:
-            st.caption(f"`.env`에서 `{env_var_name}`가 자동 감지되었습니다.")
-        elif not mock_mode:
-            st.caption(f"사용 중인 {PROVIDER_LABELS[provider]} API 키를 아래에 입력하세요.")
-
-        api_key_widget_key = (
-            f"api_key_input_{provider}_{preset_name}"
-            if provider == "openai_compatible"
-            else f"api_key_input_{provider}"
-        )
-        ui_api_key = st.text_input(
-            f"{env_var_name} (세션 메모리 전용)",
-            type="password",
-            key=api_key_widget_key,
-            placeholder=placeholder_map[provider],
-            disabled=mock_mode,
-            help="입력된 키는 메모리(session_state)에만 유지되며 로그나 파일에 절대 저장되지 않습니다.",
-        )
-        effective_api_key = ui_api_key.strip() or env_key
-
-        # API 키 접두사 기반 오선택 안내
-        if not mock_mode and effective_api_key:
-            detected = detect_provider_from_api_key(effective_api_key)
-            if detected and detected != provider:
+            elif base_url and not is_loopback_base_url(base_url):
                 st.warning(
-                    f"입력하신 키 형식이 **{PROVIDER_LABELS[detected]}** 키로 보입니다. "
-                    f"위 제공사 선택을 `{PROVIDER_LABELS[detected]}`로 맞춰 주세요."
+                    "로컬 AI 모델 모드에서는 `localhost` / `127.0.0.1` 주소만 사용할 수 있습니다. "
+                    "외부 서버는 `실제 AI API 모드`를 선택해 주세요."
                 )
+
+            local_model_cache_key = f"local::{preset_name}::{base_url}"
+            if allow_local_base_url() and is_loopback_base_url(base_url):
+                if st.button("설치된 로컬 모델 불러오기", use_container_width=True):
+                    try:
+                        live_models = fetch_available_models(
+                            provider="openai_compatible",
+                            api_key="",
+                            base_url=base_url,
+                        )
+                        if live_models:
+                            st.session_state["available_models_by_provider"][
+                                local_model_cache_key
+                            ] = live_models
+                            st.success(f"설치된 로컬 모델 {len(live_models)}개를 불러왔습니다.")
+                        else:
+                            st.warning(
+                                "설치된 로컬 모델이 없습니다. 터미널에서 `ollama pull qwen2.5:7b` 등으로 모델을 먼저 설치해 주세요."
+                            )
+                    except Exception as exc:
+                        safe_err = redact_sensitive_text(str(exc))
+                        st.error(
+                            f"로컬 모델 목록 조회 실패: {safe_err} "
+                            "(Ollama 또는 LM Studio 서버가 실행 중인지 확인해 주세요.)"
+                        )
+
+            local_options = list(
+                st.session_state["available_models_by_provider"].get(
+                    local_model_cache_key, LOCAL_RECOMMENDED_MODELS
+                )
+            )
+            local_default_idx = (
+                local_options.index(preset_default_model)
+                if preset_default_model in local_options
+                else 0
+            )
+            local_selected_model = st.selectbox(
+                "로컬 모델 선택",
+                options=local_options,
+                index=local_default_idx,
+                key=f"local_primary_model_{preset_name}_{base_url}",
+                help="선택한 모델이 모든 단계의 기본 모델로 적용되며, 하단 '단계별 모델 설정'에서 단계별 변경도 가능합니다.",
+            )
+            preset_default_model = local_selected_model
+        else:
+            # 2-B) AI 제공사 선택 및 API 키 입력 (.env 자동 로드 + 마스킹 입력, 세션 메모리 전용)
+            st.subheader("AI 제공사 & API 키")
+            provider_keys: list[ProviderName] = [
+                "gemini",
+                "openai",
+                "anthropic",
+                "openai_compatible",
+            ]
+            provider = st.selectbox(
+                "AI 제공사 (Provider)",
+                options=provider_keys,
+                index=0,
+                format_func=lambda p: PROVIDER_LABELS[p],
+                disabled=mock_mode,
+            )
+
+            env_var_name = PROVIDER_ENV_KEYS[provider]
+            env_key = get_env_api_key(provider)
+
+            if provider == "openai_compatible":
+                preset_name = st.selectbox(
+                    "호환 서비스 프리셋",
+                    options=list(OPENAI_COMPATIBLE_PRESETS.keys()),
+                    index=0,
+                    key="compat_preset_name",
+                    disabled=mock_mode,
+                )
+                preset_url, preset_default_model = OPENAI_COMPATIBLE_PRESETS[preset_name]
+                base_url = st.text_input(
+                    "Base URL",
+                    value=preset_url or get_env_base_url(),
+                    key=f"compat_base_url_{preset_name}",
+                    placeholder="https://openrouter.ai/api/v1",
+                    disabled=mock_mode,
+                ).strip()
+                if not mock_mode and is_external_deployment() and is_loopback_base_url(base_url):
+                    st.warning(
+                        "외부 네트워크 배포 모드(`EXTERNAL_DEPLOYMENT=true`)에서는 보안(SSRF 차단)을 위해 "
+                        "로컬(localhost/127.0.0.1/::1) Base URL 호출이 차단됩니다."
+                    )
+
+            placeholder_map: dict[ProviderName, str] = {
+                "gemini": "AIza... (세션 메모리에만 유지)",
+                "openai": "sk-... (세션 메모리에만 유지)",
+                "anthropic": "sk-ant-... (세션 메모리에만 유지)",
+                "openai_compatible": "API 키 입력 (로컬 Ollama는 비워둬도 됨)",
+            }
+            if env_key:
+                st.caption(f"`.env`에서 `{env_var_name}`가 자동 감지되었습니다.")
+            elif not mock_mode:
+                st.caption(f"사용 중인 {PROVIDER_LABELS[provider]} API 키를 아래에 입력하세요.")
+
+            api_key_widget_key = (
+                f"api_key_input_{provider}_{preset_name}"
+                if provider == "openai_compatible"
+                else f"api_key_input_{provider}"
+            )
+            ui_api_key = st.text_input(
+                f"{env_var_name} (세션 메모리 전용)",
+                type="password",
+                key=api_key_widget_key,
+                placeholder=placeholder_map[provider],
+                disabled=mock_mode,
+                help="입력된 키는 메모리(session_state)에만 유지되며 로그나 파일에 절대 저장되지 않습니다.",
+            )
+            effective_api_key = ui_api_key.strip() or env_key
+
+            # API 키 접두사 기반 오선택 안내
+            if not mock_mode and effective_api_key:
+                detected = detect_provider_from_api_key(effective_api_key)
+                if detected and detected != provider:
+                    st.warning(
+                        f"입력하신 키 형식이 **{PROVIDER_LABELS[detected]}** 키로 보입니다. "
+                        f"위 제공사 선택을 `{PROVIDER_LABELS[detected]}`로 맞춰 주세요."
+                    )
 
         st.divider()
 
@@ -209,18 +294,22 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
         # 4) 모델 라우팅 설정
         st.subheader("모델 라우팅 설정")
         with st.expander("단계별 모델 / Thinking 설정", expanded=False):
-            model_cache_key = (
-                f"{provider}::{preset_name}::{base_url}"
-                if provider == "openai_compatible"
-                else provider
-            )
-            model_widget_scope = (
-                f"{provider}_{preset_name}_{base_url}"
-                if provider == "openai_compatible"
-                else provider
-            )
+            if local_mode:
+                model_cache_key = local_model_cache_key
+                model_widget_scope = f"local_{preset_name}_{base_url}_{local_selected_model}"
+            else:
+                model_cache_key = (
+                    f"{provider}::{preset_name}::{base_url}"
+                    if provider == "openai_compatible"
+                    else provider
+                )
+                model_widget_scope = (
+                    f"{provider}_{preset_name}_{base_url}"
+                    if provider == "openai_compatible"
+                    else provider
+                )
 
-            can_fetch = (not mock_mode) and (
+            can_fetch = (not mock_mode) and (not local_mode) and (
                 bool(effective_api_key)
                 or (
                     provider == "openai_compatible"
@@ -247,9 +336,10 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
                         safe_err = redact_sensitive_text(str(exc), [effective_api_key])
                         st.error(f"모델 목록 조회 실패: {safe_err}")
 
+            fallback_models = LOCAL_RECOMMENDED_MODELS if local_mode else PROVIDER_MODELS[provider]
             model_options: list[str] = list(
                 st.session_state["available_models_by_provider"].get(
-                    model_cache_key, PROVIDER_MODELS[provider]
+                    model_cache_key, fallback_models
                 )
             )
             if preset_default_model and preset_default_model not in model_options:
@@ -270,7 +360,11 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
                     "직접 모델명 입력 (선택 — 입력 시 전 단계 적용)",
                     value="",
                     key=f"custom_model_{model_widget_scope}",
-                    placeholder="예: deepseek-chat, openai/gpt-4.1-mini",
+                    placeholder=(
+                        "예: qwen2.5:7b, gemma3:12b, exaone3.5:7.8b"
+                        if local_mode
+                        else "예: deepseek-chat, openai/gpt-4.1-mini"
+                    ),
                 ).strip()
 
             light_model = st.selectbox(
@@ -330,7 +424,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
         verifier_thinking=verifier_thinking,  # type: ignore[arg-type]
         # 예산 가드레일(max_rounds=3, max_tokens=120_000, max_cost_usd=1.00)은 PipelineConfig 기본값으로 자동 적용
     )
-    return config, effective_api_key
+    return config, effective_api_key, local_mode
 
 
 def _execute_workflow_with_live_ui(
@@ -634,13 +728,20 @@ def main() -> None:
     )
     _init_session_state()
 
-    config, effective_api_key = _render_sidebar()
+    config, effective_api_key, local_mode = _render_sidebar()
 
     st.title("강의 자료 요약정리 & 객관식 예상문제 생성기")
     st.caption(
         "LangGraph 결정론적 Workflow · Long Context / Hybrid RAG(KURE-v1 + BM25 + RRF) 자동 분기 · "
-        "Multi-Provider LLM (Gemini / OpenAI / Claude / OpenAI 호환) · Bounded Evaluator-Optimizer"
+        "Multi-Provider LLM (로컬 Ollama/LM Studio · Gemini · OpenAI · Claude · OpenAI 호환) · "
+        "Bounded Evaluator-Optimizer"
     )
+
+    if local_mode:
+        st.info(
+            f"**로컬 AI 모델 모드** 활성 중 — 서버: `{config.base_url}` · "
+            f"모델: `{config.standard_model}` (API 키 없이 오프라인 실행)"
+        )
 
     # 입력 영역
     with st.container(border=True):
@@ -686,11 +787,17 @@ def main() -> None:
             st.warning("강의명을 입력해야 요점정리 및 예상문제를 생성할 수 있습니다.")
         elif compat_url_error:
             st.error(compat_url_error)
+        elif local_mode and not is_local_compat:
+            st.error(
+                "로컬 AI 모델 모드에서는 `localhost` / `127.0.0.1` 주소만 사용할 수 있습니다. "
+                "외부 서버를 사용하려면 `실제 AI API 모드`를 선택해 주세요."
+            )
         elif not config.mock_mode and not effective_api_key and not is_local_compat:
             env_name = PROVIDER_ENV_KEYS[config.provider]
             st.error(
                 f"실제 AI API 모드({PROVIDER_LABELS[config.provider]})에서는 `.env`의 `{env_name}` "
-                f"또는 좌측 사이드바 API 키 입력이 필요합니다. API 키 없이 체험하려면 `Mock 테스트 모드`를 선택하세요."
+                f"또는 좌측 사이드바 API 키 입력이 필요합니다. API 키 없이 사용하려면 `로컬 AI 모델 모드` "
+                f"또는 `Mock 테스트 모드`를 선택하세요."
             )
         elif not uploaded_files and not use_sample_in_mock:
             st.warning("최소 1개 이상의 강의 자료 파일(.pdf, .txt, .md)을 업로드하세요.")
@@ -731,7 +838,13 @@ def main() -> None:
                 st.session_state["graded"] = False
             except Exception as exc:
                 safe_err = redact_sensitive_text(str(exc), [effective_api_key])
-                st.error(f"워크플로우 실행 중 오류가 발생했습니다: {safe_err}")
+                if local_mode:
+                    st.error(
+                        f"로컬 AI 실행 중 오류가 발생했습니다: {safe_err}\n\n"
+                        "로컬 서버(Ollama / LM Studio)가 실행 중인지와 선택한 모델이 설치되어 있는지 확인해 주세요."
+                    )
+                else:
+                    st.error(f"워크플로우 실행 중 오류가 발생했습니다: {safe_err}")
 
     # 결과 4개 탭 출력
     result = st.session_state.get("last_result")
