@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
+import socket
 import time
 from dataclasses import dataclass
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
@@ -16,6 +19,9 @@ from src.config import (
     THINKING_LEVEL_TO_BUDGET,
     ProviderName,
     ThinkingLevel,
+    allow_local_base_url,
+    allow_private_base_url,
+    is_external_deployment,
 )
 from src.preprocess import estimate_tokens, extract_keywords
 from src.schemas import (
@@ -33,13 +39,38 @@ from src.schemas import (
 
 T = TypeVar("T", bound=BaseModel)
 
-# 일시적 오류(재시도 대상) 판별 키워드 및 상태 코드
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
+# 일시적 오류(재시도 대상) 판별 키워드, 예외 클래스명 및 상태 코드
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504, 529}
+_TIMEOUT_EXC_NAMES = {
+    "TimeoutError",
+    "APITimeoutError",
+    "TimeoutException",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+}
+_TRANSIENT_EXC_NAMES = _TIMEOUT_EXC_NAMES | {
+    "ConnectionError",
+    "APIConnectionError",
+    "RateLimitError",
+    "InternalServerError",
+    "ConnectError",
+    "RemoteProtocolError",
+    "NetworkError",
+}
+_NON_RETRYABLE_EXC_NAMES = {
+    "AuthenticationError",
+    "PermissionDeniedError",
+    "BadRequestError",
+    "NotFoundError",
+    "UnprocessableEntityError",
+    "LengthFinishReasonError",
+    "ContentFilterFinishReasonError",
+}
+_RETRYABLE_STATUS_RE = re.compile(r"(?<![0-9a-z])(?:408|429|500|502|503|504|529)(?![0-9a-z])")
+_NON_RETRYABLE_STATUS_RE = re.compile(r"(?<![0-9a-z])(?:400|401|403|404)(?![0-9a-z])")
 _RETRYABLE_KEYWORDS = (
-    "429",
-    "503",
-    "504",
-    "529",
     "overloaded",
     "resource_exhausted",
     "unavailable",
@@ -49,13 +80,17 @@ _RETRYABLE_KEYWORDS = (
     "rate limit",
     "rate_limit",
     "temporarily unavailable",
+    "connection error",
+    "connection reset",
+    "connection refused",
+    "connection aborted",
+    "remote protocol error",
+    "server disconnected",
+    "broken pipe",
+    "eof occurred",
 )
 # 즉시 중단해야 하는 비재시도 오류 키워드
 _NON_RETRYABLE_KEYWORDS = (
-    "400",
-    "401",
-    "403",
-    "404",
     "not_found",
     "invalid_argument",
     "permission_denied",
@@ -66,6 +101,16 @@ _NON_RETRYABLE_KEYWORDS = (
     "incorrect api key",
     "api key not valid",
 )
+_BLOCKED_METADATA_HOSTS = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
+}
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.IGNORECASE)
 
 
 @dataclass
@@ -79,24 +124,285 @@ class LLMCallResult:
     latency_sec: float
 
 
+def _exc_class_names(exc: BaseException) -> set[str]:
+    return {cls.__name__ for cls in type(exc).__mro__}
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    status_code = getattr(exc, "code", None)
+    if not isinstance(status_code, int):
+        status_code = getattr(exc, "status_code", None)
+    return status_code if isinstance(status_code, int) else None
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    class_names = _exc_class_names(exc)
+    if class_names & _TIMEOUT_EXC_NAMES:
+        return True
+    # 4xx 클라이언트 오류나 ValueError/PermissionError가 메시지에 "timeout"을 포함해도 타임아웃으로 오판하지 않음
+    if isinstance(exc, (ValueError, PermissionError, KeyError, TypeError)):
+        return False
+    if class_names & _NON_RETRYABLE_EXC_NAMES:
+        return False
+    status_code = _extract_status_code(exc)
+    if status_code is not None:
+        if status_code == 408:
+            return True
+        if 400 <= status_code < 500:
+            return False
+    err_lower = str(exc).lower()
+    if _NON_RETRYABLE_STATUS_RE.search(err_lower) or any(
+        kw in err_lower for kw in _NON_RETRYABLE_KEYWORDS
+    ):
+        return False
+    return "timed out" in err_lower or "timeout" in err_lower or "deadline_exceeded" in err_lower
+
+
 def is_transient_error(exc: Exception) -> bool:
-    """429, 503, 529, timeout 등 일시적 오류만 True를 반환하고 입력/권한 오류는 즉시 False를 반환한다."""
+    """408/429, 5xx, timeout, 네트워크 연결 오류 등 일시적 오류만 True를 반환하고 입력/권한 오류는 즉시 False를 반환한다."""
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     if isinstance(exc, (ValueError, PermissionError, KeyError, TypeError)):
         return False
 
-    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
-        if status_code in _RETRYABLE_STATUS_CODES:
+    class_names = _exc_class_names(exc)
+    if class_names & _NON_RETRYABLE_EXC_NAMES:
+        return False
+    if class_names & _TRANSIENT_EXC_NAMES:
+        return True
+
+    status_code = _extract_status_code(exc)
+    if status_code is not None:
+        if status_code in _RETRYABLE_STATUS_CODES or 500 <= status_code < 600:
             return True
         if 400 <= status_code < 500:
             return False
 
     msg = str(exc).lower()
-    if any(kw in msg for kw in _NON_RETRYABLE_KEYWORDS):
+    if _NON_RETRYABLE_STATUS_RE.search(msg) or any(kw in msg for kw in _NON_RETRYABLE_KEYWORDS):
         return False
-    return any(kw in msg for kw in _RETRYABLE_KEYWORDS)
+    return bool(_RETRYABLE_STATUS_RE.search(msg) or any(kw in msg for kw in _RETRYABLE_KEYWORDS))
+
+
+def _unwrap_ip_address(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """IPv4-mapped IPv6(::ffff:a.b.c.d) 및 NAT64(64:ff9b::a.b.c.d)에서 내장 IPv4를 언래핑한다."""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return ip_obj.ipv4_mapped
+        if ip_obj in _NAT64_WELL_KNOWN:
+            return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+    return ip_obj
+
+
+def _parse_ip_literal(
+    host: str,
+) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address | None, bool]:
+    """표준 IPv4/IPv6 및 비정규(10진/8진/16진/축약) IPv4 표기를 파싱한다.
+
+    Returns:
+        (파싱된 IP 객체 또는 None, 비정규/난독화 IP 표기 여부)
+    """
+    clean_host = (host or "").strip()
+    if not clean_host:
+        return None, False
+
+    # IPv6 zone ID(%eth0, %25eth0) 제거 후 파싱 시도
+    zone_stripped = clean_host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(zone_stripped), ("%" in clean_host)
+    except ValueError:
+        pass
+
+    # POSIX inet_aton 규칙에 따른 비정규 IPv4(예: 2130706433, 0xa9fea9fe, 0177.0.0.1, 127.1, 169.254.43518) 탐지
+    parts = clean_host.split(".")
+    if 1 <= len(parts) <= 4 and all(_NUMERIC_LABEL_RE.fullmatch(p) for p in parts):
+        nums: list[int] = []
+        for part in parts:
+            lower = part.lower()
+            if lower.startswith("0x"):
+                nums.append(int(lower, 16))
+            elif len(lower) > 1 and lower.startswith("0"):
+                nums.append(int(lower, 8))
+            else:
+                nums.append(int(lower, 10))
+
+        value: int | None = None
+        if len(nums) == 1 and 0 <= nums[0] <= 0xFFFFFFFF:
+            value = nums[0]
+        elif len(nums) == 2 and 0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFFFFFF:
+            value = (nums[0] << 24) | nums[1]
+        elif (
+            len(nums) == 3
+            and 0 <= nums[0] <= 0xFF
+            and 0 <= nums[1] <= 0xFF
+            and 0 <= nums[2] <= 0xFFFF
+        ):
+            value = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+        elif len(nums) == 4 and all(0 <= n <= 0xFF for n in nums):
+            value = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+
+        if value is not None:
+            return ipaddress.IPv4Address(value), True
+
+    return None, False
+
+
+def is_loopback_base_url(base_url: str) -> bool:
+    """urlparse 기반으로 Base URL의 호스트가 실제 루프백(localhost/*.localhost/127.0.0.1/::1)인지 판별한다."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    ip_obj, is_obfuscated = _parse_ip_literal(host)
+    if ip_obj is None or is_obfuscated:
+        return False
+    return _unwrap_ip_address(ip_obj).is_loopback
+
+
+def _validate_ip_for_ssrf(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    host_display: str,
+    allow_local: bool,
+    allow_private: bool,
+) -> None:
+    ip_obj = _unwrap_ip_address(ip_obj)
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
+        raise PermissionError(
+            f"보안 정책 위반(SSRF 차단): 링크로컬·메타데이터·예약 주소({host_display})는 허용되지 않습니다."
+        )
+    if ip_obj.is_loopback:
+        if not allow_local:
+            raise PermissionError(
+                f"보안 정책 위반(SSRF 차단): 외부 배포 환경에서는 루프백 주소({host_display})가 차단됩니다."
+            )
+        return
+    if ip_obj.is_private or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK):
+        if not allow_private:
+            raise PermissionError(
+                f"보안 정책 위반(SSRF 차단): 사설 네트워크 주소({host_display})는 허용되지 않습니다."
+            )
+        return
+    if not ip_obj.is_global:
+        raise PermissionError(
+            f"보안 정책 위반(SSRF 차단): 비공인 네트워크 주소({host_display})는 허용되지 않습니다."
+        )
+
+
+def validate_compatible_base_url(
+    base_url: str,
+    *,
+    allow_local: bool | None = None,
+    allow_private: bool | None = None,
+    require_https_remote: bool | None = None,
+) -> tuple[str, bool]:
+    """OpenAI 호환 API Base URL의 스킴·호스트·SSRF 안전성을 검증하고 (정규화 URL, 루프백 여부)를 반환한다."""
+    clean = (base_url or "").strip()
+    if not clean:
+        raise ValueError(
+            "OpenAI 호환 API 모드를 사용하려면 Base URL(예: https://openrouter.ai/api/v1)을 입력해야 합니다."
+        )
+
+    parsed = urlparse(clean)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"허용되지 않는 URL 스킴입니다({parsed.scheme or '없음'}). http:// 또는 https://만 지원합니다."
+        )
+    if "@" in (parsed.netloc or "") or parsed.username or parsed.password:
+        raise PermissionError("보안 정책 위반: Base URL에 인증 정보(user:pass@)를 포함할 수 없습니다.")
+
+    # 포트 범위 사전 검증 (예: :99999, :abc)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"유효하지 않은 포트 번호가 포함된 Base URL입니다: {clean}") from exc
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError(f"유효한 호스트명이 없는 Base URL입니다: {clean}")
+
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise PermissionError(
+            f"보안 정책 위반(SSRF 차단): 클라우드 메타데이터 호스트({host})는 허용되지 않습니다."
+        )
+
+    eff_allow_local = allow_local_base_url() if allow_local is None else allow_local
+    eff_allow_private = allow_private_base_url() if allow_private is None else allow_private
+    eff_require_https = is_external_deployment() if require_https_remote is None else require_https_remote
+
+    is_loopback = False
+    literal_ip, is_obfuscated_ip = _parse_ip_literal(host)
+
+    if literal_ip is not None:
+        if is_obfuscated_ip:
+            raise PermissionError(
+                f"보안 정책 위반(SSRF 차단): 비정규/난독화 IP 주소 표기({host} -> {literal_ip})는 허용되지 않습니다."
+            )
+        unwrapped_ip = _unwrap_ip_address(literal_ip)
+        is_loopback = unwrapped_ip.is_loopback
+        _validate_ip_for_ssrf(
+            literal_ip,
+            host_display=host,
+            allow_local=eff_allow_local,
+            allow_private=eff_allow_private,
+        )
+    elif host == "localhost" or host.endswith(".localhost"):
+        is_loopback = True
+        if not eff_allow_local:
+            raise PermissionError(
+                f"보안 정책 위반(SSRF 차단): 외부 배포 환경에서는 루프백 호스트({host})가 차단됩니다."
+            )
+    else:
+        # 도메인명이 사설/메타데이터/루프백 IP로 해석되는 DNS 기반 SSRF 방어 (오프라인 환경에서는 통과)
+        try:
+            addr_infos = socket.getaddrinfo(host, port or (443 if scheme == "https" else 80))
+            for _, _, _, _, sockaddr in addr_infos:
+                resolved_ip = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
+                _validate_ip_for_ssrf(
+                    resolved_ip,
+                    host_display=f"{host} -> {resolved_ip}",
+                    allow_local=eff_allow_local,
+                    allow_private=eff_allow_private,
+                )
+        except socket.gaierror:
+            pass
+
+    if not is_loopback and eff_require_https and scheme != "https":
+        raise PermissionError(
+            f"보안 정책 위반: 외부 배포 환경에서는 원격 Base URL에 https://만 허용됩니다 ({clean})."
+        )
+
+    return clean, is_loopback
+
+
+def _build_ssrf_safe_http_client(timeout: float):
+    """리다이렉트(30x) 포함 모든 아웃바운드 요청 URL에 SSRF 검증을 강제하는 httpx.Client를 생성한다."""
+    import httpx  # type: ignore
+
+    def _validate_outgoing_request(request: httpx.Request) -> None:
+        validate_compatible_base_url(str(request.url))
+
+    return httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        max_redirects=3,
+        event_hooks={"request": [_validate_outgoing_request]},
+    )
 
 
 def extract_json_object_text(raw_text: str) -> str:
@@ -195,15 +501,25 @@ def fetch_available_models(
             "timeout": 20.0,
             "max_retries": 0,
         }
+        ssrf_http_client = None
         if provider == "openai_compatible":
             if not base_url.strip():
                 return []
-            kwargs["base_url"] = base_url.strip()
+            validated_url, is_local = validate_compatible_base_url(base_url)
+            if not clean_key and not is_local:
+                return []
+            kwargs["base_url"] = validated_url
+            ssrf_http_client = _build_ssrf_safe_http_client(timeout=20.0)
+            kwargs["http_client"] = ssrf_http_client
         elif not clean_key:
             return []
 
-        client = openai.OpenAI(**kwargs)
-        resp = client.models.list()
+        try:
+            client = openai.OpenAI(**kwargs)
+            resp = client.models.list()
+        finally:
+            if ssrf_http_client is not None:
+                ssrf_http_client.close()
         models = []
         for item in getattr(resp, "data", []):
             mid = getattr(item, "id", "") or ""
@@ -259,22 +575,21 @@ class MultiProviderStructuredClient:
             return
 
         if self.provider == "openai_compatible":
-            if not self.base_url:
-                raise ValueError(
-                    "OpenAI 호환 API 모드를 사용하려면 Base URL(예: https://openrouter.ai/api/v1)을 입력해야 합니다."
-                )
-            is_local = "localhost" in self.base_url or "127.0.0.1" in self.base_url
+            validated_url, is_local = validate_compatible_base_url(self.base_url)
+            self.base_url = validated_url
             if not self._api_key and not is_local:
                 raise PermissionError(
                     "OpenAI 호환 API를 사용하려면 API 키가 필요합니다 (로컬 Ollama 제외)."
                 )
             import openai  # type: ignore
 
+            self._http_client = _build_ssrf_safe_http_client(timeout=60.0)
             self._client = openai.OpenAI(
                 api_key=self._api_key or "ollama",
                 base_url=self.base_url,
                 timeout=60.0,
                 max_retries=0,
+                http_client=self._http_client,
             )
             return
 
@@ -395,13 +710,7 @@ class MultiProviderStructuredClient:
                 )
             except Exception as exc:
                 last_exc = exc
-                err_lower = str(exc).lower()
-                is_timeout = (
-                    isinstance(exc, TimeoutError)
-                    or "timed out" in err_lower
-                    or "timeout" in err_lower
-                )
-                if is_timeout:
+                if _is_timeout_exception(exc):
                     if timeout_retries < 1:
                         timeout_retries += 1
                         time.sleep(backoff_delays[0])
@@ -461,13 +770,19 @@ class MultiProviderStructuredClient:
 
         parsed = self._parse_gemini_response(response, response_schema)
         usage = getattr(response, "usage_metadata", None)
-        in_tok = int(
-            getattr(usage, "prompt_token_count", 0)
-            or estimate_tokens(system_instruction + user_prompt)
+        prompt_tokens = getattr(usage, "prompt_token_count", None) or 0
+        candidates_tokens = getattr(usage, "candidates_token_count", None) or 0
+        thoughts_tokens = getattr(usage, "thoughts_token_count", None) or 0
+        in_tok = (
+            int(prompt_tokens)
+            if prompt_tokens > 0
+            else estimate_tokens(system_instruction + user_prompt)
         )
-        out_tok = int(
-            getattr(usage, "candidates_token_count", 0)
-            or estimate_tokens(parsed.model_dump_json())
+        raw_out_tok = int(candidates_tokens) + int(thoughts_tokens)
+        out_tok = (
+            raw_out_tok
+            if raw_out_tok > 0
+            else estimate_tokens(parsed.model_dump_json())
         )
         return parsed, in_tok, out_tok
 
@@ -500,7 +815,30 @@ class MultiProviderStructuredClient:
                 if not is_reasoning_model:
                     parse_kwargs["temperature"] = temperature
                 completion = self._client.chat.completions.parse(**parse_kwargs)
-                parsed_obj = completion.choices[0].message.parsed
+                choices = getattr(completion, "choices", None) or []
+                if not choices:
+                    raise RuntimeError(
+                        f"OpenAI 응답에 choices가 비어 있습니다 (model={model})."
+                    )
+                first_choice = choices[0]
+                finish_reason = getattr(first_choice, "finish_reason", None)
+                if finish_reason == "length":
+                    raise ValueError(
+                        f"OpenAI 응답이 최대 출력 토큰 한도(finish_reason=length)로 잘렸습니다 "
+                        f"(model={model}). 문항 수를 줄여 다시 시도해 주세요."
+                    )
+                if finish_reason == "content_filter":
+                    raise ValueError(
+                        f"OpenAI 안전 필터에 의해 응답이 중단되었습니다 "
+                        f"(finish_reason=content_filter, model={model})."
+                    )
+                message = getattr(first_choice, "message", None)
+                refusal = getattr(message, "refusal", None)
+                if refusal:
+                    raise ValueError(
+                        f"OpenAI 모델이 응답을 거절했습니다 (refusal={refusal})."
+                    )
+                parsed_obj = getattr(message, "parsed", None)
                 if parsed_obj is not None:
                     usage = getattr(completion, "usage", None)
                     in_tok = int(
@@ -513,20 +851,38 @@ class MultiProviderStructuredClient:
                     )
                     return parsed_obj, in_tok, out_tok
             except Exception as exc:
-                # 인증/권한/404/타임아웃 오류는 폴백하지 않고 즉시 상위로 전달
+                # 실제 openai SDK는 parse()에서 length/content_filter 시 전용 예외를 발생시킴
+                exc_names = _exc_class_names(exc)
+                if "LengthFinishReasonError" in exc_names:
+                    raise ValueError(
+                        f"OpenAI 응답이 최대 출력 토큰 한도(finish_reason=length)로 잘렸습니다 "
+                        f"(model={model}). 문항 수를 줄여 다시 시도해 주세요."
+                    ) from exc
+                if "ContentFilterFinishReasonError" in exc_names:
+                    raise ValueError(
+                        f"OpenAI 안전 필터에 의해 응답이 중단되었습니다 "
+                        f"(finish_reason=content_filter, model={model})."
+                    ) from exc
+                # 잘림/거절(ValueError), 빈 choices, 권한/인증/404, 일시적 오류(5xx/429/연결/타임아웃),
+                # 그리고 response_format/json_schema 미지원과 무관한 4xx 오류는 폴백으로 삼키지 않고 즉시 전파
+                if (
+                    isinstance(exc, (ValueError, PermissionError))
+                    or _is_timeout_exception(exc)
+                    or is_transient_error(exc)
+                    or "choices가 비어" in str(exc)
+                ):
+                    raise
                 err_lower = str(exc).lower()
-                if any(
+                is_schema_compat_issue = any(
                     kw in err_lower
-                    for kw in (
-                        "401",
-                        "403",
-                        "404",
-                        "429",
-                        "timeout",
-                        "timed out",
-                        "api key",
-                        "authentication",
-                    )
+                    for kw in ("response_format", "json_schema", "structured", "not supported", "unsupported")
+                )
+                status_code = _extract_status_code(exc)
+                if not is_schema_compat_issue and (
+                    (exc_names & _NON_RETRYABLE_EXC_NAMES)
+                    or (status_code is not None and 400 <= status_code < 500)
+                    or _NON_RETRYABLE_STATUS_RE.search(err_lower)
+                    or any(kw in err_lower for kw in ("api key", "authentication", "permission"))
                 ):
                     raise
 
@@ -564,7 +920,29 @@ class MultiProviderStructuredClient:
             else:
                 raise
 
-        content = completion.choices[0].message.content or ""
+        choices = getattr(completion, "choices", None) or []
+        if not choices:
+            raise RuntimeError(
+                f"OpenAI 호환 API 응답에 choices가 비어 있습니다 (model={model})."
+            )
+        first_choice = choices[0]
+        finish_reason = getattr(first_choice, "finish_reason", None)
+        if finish_reason == "length":
+            raise ValueError(
+                f"모델 응답이 최대 출력 토큰 한도(finish_reason=length)로 잘렸습니다 "
+                f"(model={model}). 문항 수를 줄여 다시 시도해 주세요."
+            )
+        if finish_reason == "content_filter":
+            raise ValueError(
+                f"안전 필터에 의해 응답이 중단되었습니다 "
+                f"(finish_reason=content_filter, model={model})."
+            )
+        message = getattr(first_choice, "message", None)
+        refusal = getattr(message, "refusal", None)
+        if refusal:
+            raise ValueError(f"모델이 응답을 거절했습니다 (refusal={refusal}).")
+
+        content = getattr(message, "content", None) or ""
         parsed_obj = response_schema.model_validate_json(
             extract_json_object_text(content)
         )
@@ -590,9 +968,20 @@ class MultiProviderStructuredClient:
     ) -> tuple[T, int, int]:
         """Anthropic Claude: Forced Tool Use로 Pydantic Structured Output을 100% 보장한다."""
         tool_name = "emit_structured_output"
+        lowered_model = model.lower()
+        if any(
+            legacy in lowered_model
+            for legacy in ("claude-3-opus", "claude-3-sonnet", "claude-3-haiku")
+        ):
+            anthropic_max_tokens = 4096
+        elif "claude-3-5-" in lowered_model:
+            anthropic_max_tokens = 8192
+        else:
+            anthropic_max_tokens = 16384
+
         response = self._client.messages.create(
             model=model,
-            max_tokens=8192,
+            max_tokens=anthropic_max_tokens,
             temperature=temperature,
             system=system_instruction,
             messages=[{"role": "user", "content": user_prompt}],
@@ -605,6 +994,17 @@ class MultiProviderStructuredClient:
             ],
             tool_choice={"type": "tool", "name": tool_name},
         )
+
+        stop_reason = getattr(response, "stop_reason", None)
+        if stop_reason == "max_tokens":
+            raise ValueError(
+                f"Anthropic Claude 응답이 max_tokens({anthropic_max_tokens}) 한도로 인해 잘렸습니다 "
+                f"(model={model}). 문항 수를 줄여 다시 시도해 주세요."
+            )
+        if stop_reason == "refusal":
+            raise ValueError(
+                f"Anthropic Claude 모델이 안전 정책으로 응답을 거절했습니다 (model={model}, stop_reason=refusal)."
+            )
 
         parsed_obj: T | None = None
         for block in getattr(response, "content", []):
@@ -659,14 +1059,43 @@ class MultiProviderStructuredClient:
 
     @staticmethod
     def _parse_gemini_response(response: Any, response_schema: type[T]) -> T:
-        """Gemini SDK 응답에서 Pydantic 모델을 추출·검증한다."""
+        """Gemini SDK 응답의 차단·잘림 여부를 점검하고 Pydantic 모델을 추출·검증한다."""
+        prompt_feedback = getattr(response, "prompt_feedback", None)
+        block_reason = getattr(prompt_feedback, "block_reason", None)
+        if block_reason and "UNSPECIFIED" not in str(block_reason).upper():
+            raise ValueError(
+                f"Gemini 안전 필터에 의해 요청이 차단되었습니다 (block_reason={block_reason})."
+            )
+
+        candidates = getattr(response, "candidates", None) or []
+        finish_reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+        finish_str = str(finish_reason).upper() if finish_reason is not None else ""
+        if "MAX_TOKENS" in finish_str:
+            raise ValueError(
+                "Gemini 응답이 최대 출력 토큰 한도(MAX_TOKENS)로 인해 잘렸습니다. "
+                "문항 수를 줄이거나 더 큰 출력 한도의 모델을 선택해 주세요."
+            )
+        if any(
+            reason in finish_str
+            for reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII")
+        ):
+            raise ValueError(
+                f"Gemini 응답이 안전/정책 필터로 중단되었습니다 (finish_reason={finish_reason})."
+            )
+
         parsed_attr = getattr(response, "parsed", None)
         if isinstance(parsed_attr, response_schema):
             return parsed_attr
         if isinstance(parsed_attr, dict):
             return response_schema.model_validate(parsed_attr)
 
-        raw_text = (getattr(response, "text", None) or "").strip()
+        try:
+            raw_text = (getattr(response, "text", None) or "").strip()
+        except ValueError as exc:
+            raise ValueError(
+                f"Gemini 응답 본문을 읽을 수 없습니다 "
+                f"(block_reason={block_reason}, finish_reason={finish_reason}): {exc}"
+            ) from exc
         return response_schema.model_validate_json(extract_json_object_text(raw_text))
 
     # ------------------------------------------------------------------
