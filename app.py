@@ -10,6 +10,8 @@ from typing import Any
 import streamlit as st
 
 from src.config import (
+    MAX_TOTAL_UPLOAD_SIZE_MB,
+    MAX_UPLOAD_FILE_SIZE_MB,
     OPENAI_COMPATIBLE_PRESETS,
     PROVIDER_DEFAULT_ROUTES,
     PROVIDER_ENV_KEYS,
@@ -18,14 +20,20 @@ from src.config import (
     THINKING_LEVELS,
     PipelineConfig,
     ProviderName,
+    allow_local_base_url,
     detect_provider_from_api_key,
     ensure_workspace_dirs,
     get_env_api_key,
     get_env_base_url,
+    is_external_deployment,
 )
 from src.exporter import CHOICE_SYMBOLS
-from src.harness import save_uploaded_input
-from src.llm_client import fetch_available_models
+from src.harness import redact_sensitive_text, save_uploaded_input
+from src.llm_client import (
+    fetch_available_models,
+    is_loopback_base_url,
+    validate_compatible_base_url,
+)
 from src.schemas import StudyGuideDraft
 from src.workflow import StudyGuideWorkflowRunner
 
@@ -64,6 +72,7 @@ STOP_REASON_LABELS: dict[str, str] = {
     "budget_tokens_exceeded": "최대 토큰 예산 한도 도달 (Graceful Degradation)",
     "budget_cost_exceeded": "최대 비용(USD) 예산 한도 도달 (Graceful Degradation)",
     "budget_steps_exceeded": "최대 스텝 한도 도달 (Graceful Degradation)",
+    "completed_unverified": "검증 미완료 상태에서 종료 (최선 결과 반환)",
 }
 
 
@@ -71,7 +80,6 @@ def _init_session_state() -> None:
     """Streamlit 세션 상태를 초기화한다 (API 키는 세션 메모리에만 유지)."""
     ensure_workspace_dirs()
     defaults: dict[str, Any] = {
-        "api_key_input": "",
         "last_result": None,
         "user_answers": {},
         "graded": False,
@@ -116,6 +124,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
 
         env_var_name = PROVIDER_ENV_KEYS[provider]
         env_key = get_env_api_key(provider)
+        preset_name = ""
         base_url = ""
         preset_default_model = ""
 
@@ -124,15 +133,22 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
                 "호환 서비스 프리셋",
                 options=list(OPENAI_COMPATIBLE_PRESETS.keys()),
                 index=0,
+                key="compat_preset_name",
                 disabled=mock_mode,
             )
             preset_url, preset_default_model = OPENAI_COMPATIBLE_PRESETS[preset_name]
             base_url = st.text_input(
                 "Base URL",
                 value=preset_url or get_env_base_url(),
+                key=f"compat_base_url_{preset_name}",
                 placeholder="https://openrouter.ai/api/v1",
                 disabled=mock_mode,
             ).strip()
+            if not mock_mode and is_external_deployment() and is_loopback_base_url(base_url):
+                st.warning(
+                    "외부 네트워크 배포 모드(`EXTERNAL_DEPLOYMENT=true`)에서는 보안(SSRF 차단)을 위해 "
+                    "로컬(localhost/127.0.0.1/::1) Base URL 호출이 차단됩니다."
+                )
 
         placeholder_map: dict[ProviderName, str] = {
             "gemini": "AIza... (세션 메모리에만 유지)",
@@ -145,10 +161,15 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
         elif not mock_mode:
             st.caption(f"사용 중인 {PROVIDER_LABELS[provider]} API 키를 아래에 입력하세요.")
 
+        api_key_widget_key = (
+            f"api_key_input_{provider}_{preset_name}"
+            if provider == "openai_compatible"
+            else f"api_key_input_{provider}"
+        )
         ui_api_key = st.text_input(
             f"{env_var_name} (세션 메모리 전용)",
             type="password",
-            key="api_key_input",
+            key=api_key_widget_key,
             placeholder=placeholder_map[provider],
             disabled=mock_mode,
             help="입력된 키는 메모리(session_state)에만 유지되며 로그나 파일에 절대 저장되지 않습니다.",
@@ -188,11 +209,23 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
         # 4) 모델 라우팅 설정
         st.subheader("모델 라우팅 설정")
         with st.expander("단계별 모델 / Thinking 설정", expanded=False):
+            model_cache_key = (
+                f"{provider}::{preset_name}::{base_url}"
+                if provider == "openai_compatible"
+                else provider
+            )
+            model_widget_scope = (
+                f"{provider}_{preset_name}_{base_url}"
+                if provider == "openai_compatible"
+                else provider
+            )
+
             can_fetch = (not mock_mode) and (
                 bool(effective_api_key)
                 or (
                     provider == "openai_compatible"
-                    and ("localhost" in base_url or "127.0.0.1" in base_url)
+                    and allow_local_base_url()
+                    and is_loopback_base_url(base_url)
                 )
             )
             if can_fetch:
@@ -204,16 +237,19 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
                             base_url=base_url,
                         )
                         if live_models:
-                            st.session_state["available_models_by_provider"][provider] = live_models
+                            st.session_state["available_models_by_provider"][
+                                model_cache_key
+                            ] = live_models
                             st.success(f"사용 가능한 모델 {len(live_models)}개를 불러왔습니다.")
                         else:
                             st.warning("조회된 모델이 없어 기본 프리셋을 유지합니다.")
                     except Exception as exc:
-                        st.error(f"모델 목록 조회 실패: {exc}")
+                        safe_err = redact_sensitive_text(str(exc), [effective_api_key])
+                        st.error(f"모델 목록 조회 실패: {safe_err}")
 
             model_options: list[str] = list(
                 st.session_state["available_models_by_provider"].get(
-                    provider, PROVIDER_MODELS[provider]
+                    model_cache_key, PROVIDER_MODELS[provider]
                 )
             )
             if preset_default_model and preset_default_model not in model_options:
@@ -233,6 +269,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
                 custom_model = st.text_input(
                     "직접 모델명 입력 (선택 — 입력 시 전 단계 적용)",
                     value="",
+                    key=f"custom_model_{model_widget_scope}",
                     placeholder="예: deepseek-chat, openai/gpt-4.1-mini",
                 ).strip()
 
@@ -240,19 +277,19 @@ def _render_sidebar() -> tuple[PipelineConfig, str]:
                 "경량 모델 (단원 추출/요약)",
                 options=model_options,
                 index=_pick_default(def_light, 0),
-                key=f"light_model_{provider}",
+                key=f"light_model_{model_widget_scope}",
             )
             standard_model = st.selectbox(
                 "일반 모델 (요약 통합/객관식 출제)",
                 options=model_options,
                 index=_pick_default(def_std, 0),
-                key=f"std_model_{provider}",
+                key=f"std_model_{model_widget_scope}",
             )
             verifier_model = st.selectbox(
                 "검증 모델 (독립 Verifier)",
                 options=model_options,
                 index=_pick_default(def_ver, 0),
-                key=f"ver_model_{provider}",
+                key=f"ver_model_{model_widget_scope}",
             )
 
             if custom_model:
@@ -337,6 +374,9 @@ def _execute_workflow_with_live_ui(
             else:
                 progress_bar.progress(prog, text=f"완료: {label}")
                 status_box.write(f"✔ **{label}** 완료 — {detail}")
+                if node == "ingest_and_preprocess":
+                    for warn in event.get("preprocess_warnings", []):
+                        status_box.warning(warn)
 
             if strategy:
                 strategy_display = (
@@ -347,16 +387,21 @@ def _execute_workflow_with_live_ui(
             tokens_slot.metric("누적 토큰", f"{tot_tok:,}")
             cost_slot.metric("누적 비용 (USD)", f"${est_cost:.4f}")
 
-        runner = StudyGuideWorkflowRunner(
-            config=config,
-            api_key=api_key,
-            progress_callback=on_progress,
-        )
-        result = runner.run(
-            lecture_title=lecture_title or "전공 강의 요약",
-            input_files=input_paths or [],
-            run_id=run_id,
-        )
+        try:
+            runner = StudyGuideWorkflowRunner(
+                config=config,
+                api_key=api_key,
+                progress_callback=on_progress,
+            )
+            result = runner.run(
+                lecture_title=lecture_title or "전공 강의 요약",
+                input_files=input_paths or [],
+                run_id=run_id,
+            )
+        except Exception:
+            progress_bar.progress(1.0, text="오류 발생으로 중단됨")
+            status_box.update(label="워크플로우 실행 오류", state="error")
+            raise
 
         stop_label = STOP_REASON_LABELS.get(
             result.get("stop_reason", ""), result.get("stop_reason", "완료")
@@ -412,9 +457,9 @@ def _render_tab_mcqs(draft: StudyGuideDraft, run_id: str) -> None:
 
     answers: dict[int, int] = st.session_state.get("user_answers", {})
 
-    for mcq in draft.mcqs:
+    for q_idx, mcq in enumerate(draft.mcqs, start=1):
         st.markdown(
-            f"#### 문제 {mcq.id}. {mcq.question}  "
+            f"#### 문제 {q_idx}. {mcq.question}  "
             f"`{mcq.topic}` · `난이도: {mcq.difficulty}`"
         )
         choice_options = [
@@ -422,19 +467,23 @@ def _render_tab_mcqs(draft: StudyGuideDraft, run_id: str) -> None:
             for i, text in enumerate(mcq.choices)
         ]
         selected_label = st.radio(
-            label=f"문제 {mcq.id} 보기 선택",
+            label=f"문제 {q_idx} 보기 선택",
             options=choice_options,
             index=None,
-            key=f"mcq_{run_id}_{mcq.id}",
+            key=f"mcq_{run_id}_{q_idx}",
             label_visibility="collapsed",
         )
         if selected_label is not None:
-            answers[mcq.id] = choice_options.index(selected_label) + 1
+            answers[q_idx] = choice_options.index(selected_label) + 1
 
         # 채점 완료 또는 정답/해설 토글 ON 시 해설 표시
         if st.session_state.get("graded") or show_solutions:
-            user_pick = answers.get(mcq.id)
-            correct_sym = CHOICE_SYMBOLS[mcq.answer_index - 1]
+            user_pick = answers.get(q_idx)
+            correct_sym = (
+                CHOICE_SYMBOLS[mcq.answer_index - 1]
+                if 1 <= mcq.answer_index <= len(CHOICE_SYMBOLS)
+                else f"({mcq.answer_index})"
+            )
             if user_pick is not None:
                 if user_pick == mcq.answer_index:
                     st.success(f"정답입니다! ({correct_sym} {mcq.answer_index}번)")
@@ -459,16 +508,20 @@ def _render_tab_mcqs(draft: StudyGuideDraft, run_id: str) -> None:
         if st.button("선택 초기화", use_container_width=True):
             st.session_state["user_answers"] = {}
             st.session_state["graded"] = False
-            for mcq in draft.mcqs:
-                st.session_state.pop(f"mcq_{run_id}_{mcq.id}", None)
+            for q_idx, _ in enumerate(draft.mcqs, start=1):
+                st.session_state.pop(f"mcq_{run_id}_{q_idx}", None)
             st.rerun()
 
     if st.session_state.get("graded"):
         total = len(draft.mcqs)
         correct = sum(
-            1 for mcq in draft.mcqs if answers.get(mcq.id) == mcq.answer_index
+            1
+            for q_idx, mcq in enumerate(draft.mcqs, start=1)
+            if answers.get(q_idx) == mcq.answer_index
         )
-        answered = len(answers)
+        answered = sum(
+            1 for q_idx, _ in enumerate(draft.mcqs, start=1) if q_idx in answers
+        )
         score_pct = (correct / total * 100.0) if total else 0.0
         st.success(
             f"**채점 결과:** {correct} / {total} 문항 정답 ({score_pct:.1f}점) — 응답한 문항 수: {answered}/{total}"
@@ -600,6 +653,10 @@ def main() -> None:
             "강의 자료 업로드 (.pdf, .txt, .md 다중 업로드 지원)",
             type=["pdf", "txt", "md"],
             accept_multiple_files=True,
+            help=(
+                f"파일당 최대 {MAX_UPLOAD_FILE_SIZE_MB}MB, 총 {MAX_TOTAL_UPLOAD_SIZE_MB}MB까지 지원합니다. "
+                "텍스트 레이어가 없는 이미지 전용 스캔 PDF는 현재 OCR을 지원하지 않습니다."
+            ),
         )
 
         use_sample_in_mock = False
@@ -617,11 +674,16 @@ def main() -> None:
 
     # 신규 실행
     if run_clicked:
-        is_local_compat = config.provider == "openai_compatible" and (
-            "localhost" in config.base_url or "127.0.0.1" in config.base_url
-        )
-        if not config.mock_mode and config.provider == "openai_compatible" and not config.base_url:
-            st.error("OpenAI 호환 API 모드에서는 좌측 사이드바에서 Base URL을 입력해 주세요.")
+        compat_url_error: str | None = None
+        is_local_compat = False
+        if not config.mock_mode and config.provider == "openai_compatible":
+            try:
+                _, is_local_compat = validate_compatible_base_url(config.base_url)
+            except Exception as exc:
+                compat_url_error = str(exc)
+
+        if compat_url_error:
+            st.error(compat_url_error)
         elif not config.mock_mode and not effective_api_key and not is_local_compat:
             env_name = PROVIDER_ENV_KEYS[config.provider]
             st.error(
@@ -635,6 +697,13 @@ def main() -> None:
             saved_paths: list[Path] = []
             try:
                 if uploaded_files:
+                    max_total_bytes = MAX_TOTAL_UPLOAD_SIZE_MB * 1024 * 1024
+                    total_bytes = sum(len(up_file.getvalue()) for up_file in uploaded_files)
+                    if total_bytes > max_total_bytes:
+                        raise ValueError(
+                            f"전체 업로드 용량({total_bytes / (1024 * 1024):.2f}MB)이 "
+                            f"허용 상한({MAX_TOTAL_UPLOAD_SIZE_MB}MB)을 초과했습니다."
+                        )
                     for up_file in uploaded_files:
                         saved_paths.append(
                             save_uploaded_input(run_id, up_file.name, up_file.getvalue())
@@ -659,11 +728,14 @@ def main() -> None:
                 st.session_state["user_answers"] = {}
                 st.session_state["graded"] = False
             except Exception as exc:
-                st.error(f"워크플로우 실행 중 오류가 발생했습니다: {exc}")
+                safe_err = redact_sensitive_text(str(exc), [effective_api_key])
+                st.error(f"워크플로우 실행 중 오류가 발생했습니다: {safe_err}")
 
     # 결과 4개 탭 출력
     result = st.session_state.get("last_result")
     if result and result.get("draft"):
+        for warn in result.get("preprocess_warnings", []):
+            st.warning(f"문서 전처리 안내: {warn}")
         draft = StudyGuideDraft.model_validate(result["draft"])
         tab1, tab2, tab3, tab4 = st.tabs(
             [
