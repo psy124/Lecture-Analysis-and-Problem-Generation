@@ -1010,3 +1010,38 @@ def test_sanitize_filename_truncation_redact_secrets_and_exporter_numbering() ->
     )
     assert "문제 01." in txt and "문제 02." in txt and "문제 03." in txt and "문제 04." in txt
     assert "04번:" in txt
+
+
+def test_apptest_requires_lecture_title_before_generation() -> None:
+    """강의명이 비어 있거나 공백뿐이면 생성을 차단하고, 입력 시 정상 실행됨을 검증한다."""
+    at = AppTest.from_file(str(PROJECT_ROOT / "app.py"))
+    at.run(timeout=15)
+    assert not at.exception
+
+    title_input = next(t for t in at.text_input if "강의명" in t.label)
+    assert title_input.value == ""
+
+    # 빈 강의명으로 실행 시도 -> 경고 출력 및 미실행
+    run_btn = next(b for b in at.button if "요점정리 및 예상문제 생성" in b.label)
+    run_btn.click().run(timeout=15)
+    assert not at.exception
+    assert at.session_state["last_result"] is None
+    assert any("강의명을 입력해야" in w.value for w in at.warning)
+
+    # 공백만 입력해도 차단
+    title_input = next(t for t in at.text_input if "강의명" in t.label)
+    title_input.set_value("   ")
+    run_btn = next(b for b in at.button if "요점정리 및 예상문제 생성" in b.label)
+    run_btn.click().run(timeout=15)
+    assert not at.exception
+    assert at.session_state["last_result"] is None
+    assert any("강의명을 입력해야" in w.value for w in at.warning)
+
+    # 강의명 입력 후 실행 -> Mock 워크플로우 정상 완료
+    title_input = next(t for t in at.text_input if "강의명" in t.label)
+    title_input.set_value("운영체제 1~3장")
+    run_btn = next(b for b in at.button if "요점정리 및 예상문제 생성" in b.label)
+    run_btn.click().run(timeout=30)
+    assert not at.exception
+    assert at.session_state["last_result"] is not None
+    assert at.session_state["last_result"]["lecture_title"] == "운영체제 1~3장"

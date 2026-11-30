@@ -645,10 +645,10 @@ def main() -> None:
     # 입력 영역
     with st.container(border=True):
         lecture_title = st.text_input(
-            "강의명",
+            "강의명 (필수)",
             value="",
             placeholder="예: 데이터베이스 시스템 1~6주차",
-        )
+        ).strip()
         uploaded_files = st.file_uploader(
             "강의 자료 업로드 (.pdf, .txt, .md 다중 업로드 지원)",
             type=["pdf", "txt", "md"],
@@ -682,7 +682,9 @@ def main() -> None:
             except Exception as exc:
                 compat_url_error = str(exc)
 
-        if compat_url_error:
+        if not lecture_title:
+            st.warning("강의명을 입력해야 요점정리 및 예상문제를 생성할 수 있습니다.")
+        elif compat_url_error:
             st.error(compat_url_error)
         elif not config.mock_mode and not effective_api_key and not is_local_compat:
             env_name = PROVIDER_ENV_KEYS[config.provider]
