@@ -23,6 +23,39 @@ OUTPUTS_DIR: Path = WORKSPACE_ROOT / "outputs"
 CHECKPOINTS_DIR: Path = WORKSPACE_ROOT / "checkpoints"
 LOGS_DIR: Path = WORKSPACE_ROOT / "logs"
 
+# 외부 네트워크 배포 및 리소스 고갈(DoS) 방어 설정
+MAX_UPLOAD_FILE_SIZE_MB: int = max(1, int(os.getenv("MAX_UPLOAD_FILE_SIZE_MB", "25")))
+MAX_TOTAL_UPLOAD_SIZE_MB: int = max(
+    MAX_UPLOAD_FILE_SIZE_MB, int(os.getenv("MAX_TOTAL_UPLOAD_SIZE_MB", "50"))
+)
+MAX_PDF_PAGES: int = max(1, int(os.getenv("MAX_PDF_PAGES", "300")))
+
+
+def is_external_deployment() -> bool:
+    """외부 네트워크 배포 모드 여부를 환경변수에서 실시간 조회한다."""
+    return os.getenv("EXTERNAL_DEPLOYMENT", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def allow_local_base_url() -> bool:
+    """루프백(localhost/127.0.0.1/::1) 호환 API 엔드포인트 허용 여부를 반환한다."""
+    explicit = os.getenv("ALLOW_LOCAL_BASE_URL")
+    if explicit is not None and explicit.strip() != "":
+        return explicit.strip().lower() in ("1", "true", "yes")
+    return not is_external_deployment()
+
+
+def allow_private_base_url() -> bool:
+    """사설 대역(RFC1918 등) 호환 API 엔드포인트 허용 여부를 반환한다 (기본 차단)."""
+    return os.getenv("ALLOW_PRIVATE_BASE_URL", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
 PROVIDER_LABELS: dict[ProviderName, str] = {
     "gemini": "Google Gemini",
     "openai": "OpenAI (GPT)",
