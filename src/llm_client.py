@@ -570,6 +570,8 @@ class MultiProviderStructuredClient:
         # API 키는 인스턴스 메모리에만 유지하며 절대 로그/파일로 내보내지 않는다.
         self._api_key = (api_key or "").strip()
         self._client: Any = None
+        self._is_local_compat: bool = False
+        self._timeout_sec: float = 60.0
 
         if self.mock_mode:
             return
@@ -577,17 +579,19 @@ class MultiProviderStructuredClient:
         if self.provider == "openai_compatible":
             validated_url, is_local = validate_compatible_base_url(self.base_url)
             self.base_url = validated_url
+            self._is_local_compat = is_local
+            self._timeout_sec = 240.0 if is_local else 60.0
             if not self._api_key and not is_local:
                 raise PermissionError(
                     "OpenAI 호환 API를 사용하려면 API 키가 필요합니다 (로컬 Ollama 제외)."
                 )
             import openai  # type: ignore
 
-            self._http_client = _build_ssrf_safe_http_client(timeout=60.0)
+            self._http_client = _build_ssrf_safe_http_client(timeout=self._timeout_sec)
             self._client = openai.OpenAI(
                 api_key=self._api_key or "ollama",
                 base_url=self.base_url,
-                timeout=60.0,
+                timeout=self._timeout_sec,
                 max_retries=0,
                 http_client=self._http_client,
             )
@@ -716,8 +720,8 @@ class MultiProviderStructuredClient:
                         time.sleep(backoff_delays[0])
                         continue
                     raise TimeoutError(
-                        f"모델 '{model}' 응답이 60초를 초과했습니다. "
-                        f"사이드바에서 더 빠른 경량 모델을 선택하거나 다시 시도해 주세요."
+                        f"모델 '{model}' 응답이 {int(self._timeout_sec)}초를 초과했습니다. "
+                        f"사이드바에서 더 빠른 경량 모델 또는 '초고속/빠름' 모드를 선택해 다시 시도해 주세요."
                     ) from exc
                 if attempt < len(backoff_delays) and is_transient_error(exc):
                     time.sleep(backoff_delays[attempt])

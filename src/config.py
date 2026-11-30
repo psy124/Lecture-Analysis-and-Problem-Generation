@@ -250,6 +250,8 @@ class PipelineConfig:
     mock_mode: bool = True
     provider: ProviderName = "gemini"
     base_url: str = field(default_factory=get_env_base_url)
+    fast_local_mode: bool = False
+    local_context_char_budget: int = 10_000
 
     # 출제 옵션
     num_questions: int = 10

@@ -1086,3 +1086,59 @@ def test_apptest_local_ai_model_mode() -> None:
     assert not at.exception
     assert at.session_state["last_result"] is None
     assert any("localhost" in e.value for e in at.error)
+
+
+def test_local_fast_mode_timeout_and_context_compaction(tmp_path: Path) -> None:
+    """로컬 서버 240초 타임아웃, 초고속 모드(extract/LLM verify 생략), 컨텍스트 압축을 검증한다."""
+    from src.schemas import DocumentPage
+    from src.workflow import _compact_context_for_local
+
+    # 1) 로컬 루프백 클라이언트는 240초 타임아웃, 외부 호환 클라이언트는 60초 타임아웃
+    local_client = MultiProviderStructuredClient(
+        provider="openai_compatible",
+        api_key="",
+        base_url="http://localhost:11434/v1",
+        mock_mode=False,
+    )
+    assert local_client._timeout_sec == 240.0
+    assert local_client._is_local_compat is True
+
+    # 2) 대용량 페이지 컨텍스트가 local_context_char_budget 이내로 전 구간 압축됨
+    pages = [
+        DocumentPage(
+            source="big.pdf",
+            page=i,
+            section=f"Chapter {i}",
+            raw_text=f"페이지 {i} 핵심 내용 " * 80,
+            clean_text=f"페이지 {i} 핵심 내용 " * 80,
+            token_count=300,
+        )
+        for i in range(1, 21)
+    ]
+    raw_big = "\n\n".join(f"### [big.pdf, p.{p.page}] 단원: {p.section}\n{p.clean_text}" for p in pages)
+    compacted = _compact_context_for_local(pages, raw_big, max_chars=4_000)
+    assert len(compacted) <= 4_100
+    assert "[big.pdf, p.1]" in compacted
+    assert "[big.pdf, p.20]" in compacted
+
+    # 3) 초고속 로컬 모드(fast_local_mode=True, max_rounds=0)는 단원 추출·AI 검증을 생략하고 1회 초안 생성으로 완료
+    md_path = save_uploaded_input(
+        "fast_local_test",
+        "lecture.md",
+        b"# Ch1\nOS manages CPU and memory.\n# Ch2\nThreads share code, data, and heap.",
+    )
+    cfg = PipelineConfig(
+        mock_mode=True,
+        fast_local_mode=True,
+        max_rounds=0,
+        num_questions=5,
+        num_choices=4,
+    )
+    runner = StudyGuideWorkflowRunner(config=cfg, api_key="")
+    res = runner.run(lecture_title="로컬 초고속 테스트", input_files=[md_path], run_id="fast_local_test")
+    assert res["draft"] is not None
+    step_by_name = {log["step_name"]: log for log in res["step_logs"]}
+    assert "생략" in step_by_name["extract_key_concepts"]["detail"]
+    assert step_by_name["evaluate_quality"]["model"] == "programmatic-check"
+    assert len(res["evaluation_history"]) == 1
+    assert res["stop_reason"] in ("passed_rubric", "max_rounds_reached")

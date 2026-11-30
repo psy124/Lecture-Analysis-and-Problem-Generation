@@ -119,6 +119,8 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
         effective_api_key = ""
         local_model_cache_key = ""
         local_selected_model = ""
+        fast_local_mode = False
+        max_rounds = 3
 
         if local_mode:
             # 2-A) 로컬 AI 모델 전용 설정 (API 키 불필요)
@@ -193,6 +195,31 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
                 help="선택한 모델이 모든 단계의 기본 모델로 적용되며, 하단 '단계별 모델 설정'에서 단계별 변경도 가능합니다.",
             )
             preset_default_model = local_selected_model
+
+            local_speed_choice = st.radio(
+                "로컬 생성 속도",
+                options=[
+                    "초고속 (추천 · 초안 1회, 약 1분 내외)",
+                    "균형 (AI 검증 1회, 약 1.5~2분)",
+                    "정밀 (단원별 추출 + 검증, 약 3~5분)",
+                ],
+                index=0,
+                key="local_speed_profile",
+                help=(
+                    "초고속: 단원 개별 추출과 AI 재검증을 생략하고 1회 호출 + 코드 정합성 검사로 빠르게 생성합니다.\n"
+                    "균형: 1회 통합 생성 후 AI Verifier가 1회 검증·보완합니다.\n"
+                    "정밀: 단원별 순차 추출 후 최대 2회 검증·개선합니다."
+                ),
+            )
+            if local_speed_choice.startswith("초고속"):
+                fast_local_mode = True
+                max_rounds = 0
+            elif local_speed_choice.startswith("균형"):
+                fast_local_mode = True
+                max_rounds = 1
+            else:
+                fast_local_mode = False
+                max_rounds = 2
         else:
             # 2-B) AI 제공사 선택 및 API 키 입력 (.env 자동 로드 + 마스킹 입력, 세션 메모리 전용)
             st.subheader("AI 제공사 & API 키")
@@ -414,6 +441,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
         mock_mode=mock_mode,
         provider=provider,
         base_url=base_url,
+        fast_local_mode=fast_local_mode,
         num_questions=int(num_questions),
         num_choices=int(num_choices),
         light_model=light_model,
@@ -422,7 +450,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
         standard_thinking=standard_thinking,  # type: ignore[arg-type]
         verifier_model=verifier_model,
         verifier_thinking=verifier_thinking,  # type: ignore[arg-type]
-        # 예산 가드레일(max_rounds=3, max_tokens=120_000, max_cost_usd=1.00)은 PipelineConfig 기본값으로 자동 적용
+        max_rounds=max_rounds,
     )
     return config, effective_api_key, local_mode
 
@@ -738,9 +766,14 @@ def main() -> None:
     )
 
     if local_mode:
+        speed_tag = (
+            "초고속 (1회 생성)"
+            if config.fast_local_mode and config.max_rounds == 0
+            else ("균형 (검증 1회)" if config.fast_local_mode else f"정밀 (최대 {config.max_rounds}회 검증)")
+        )
         st.info(
             f"**로컬 AI 모델 모드** 활성 중 — 서버: `{config.base_url}` · "
-            f"모델: `{config.standard_model}` (API 키 없이 오프라인 실행)"
+            f"모델: `{config.standard_model}` · 속도: **{speed_tag}** (API 키 없이 오프라인 실행)"
         )
 
     # 입력 영역

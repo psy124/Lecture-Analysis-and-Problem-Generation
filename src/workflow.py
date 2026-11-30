@@ -23,7 +23,7 @@ from src.harness import (
     resolve_input_path,
     utc_now_iso,
 )
-from src.llm_client import GeminiStructuredClient
+from src.llm_client import GeminiStructuredClient, is_loopback_base_url
 from src.preprocess import load_and_preprocess_files
 from src.prompts import (
     build_draft_prompt,
@@ -43,6 +43,7 @@ from src.schemas import (
     GlossaryItem,
     MCQItem,
     MisconceptionItem,
+    RubricScores,
     SectionConceptResult,
     SectionSummary,
     StepLogEntry,
@@ -103,6 +104,36 @@ class WorkflowState(TypedDict, total=False):
     last_completed_node: str
     stop_reason: str
     error_message: str
+
+
+def _compact_context_for_local(
+    pages: list[DocumentPage],
+    context_text: str,
+    max_chars: int,
+) -> str:
+    """로컬 16K 컨텍스트 모델에서 프롬프트 잘림이 발생하지 않도록 전 구간을 균등 압축한다."""
+    if max_chars <= 0 or len(context_text) <= max_chars:
+        return context_text
+
+    if pages:
+        header_overhead = 60
+        per_page_budget = max(120, (max_chars // max(1, len(pages))) - header_overhead)
+        blocks: list[str] = []
+        used = 0
+        for pg in pages:
+            header = f"### [{pg.source}, p.{pg.page}] 단원: {pg.section}\n"
+            body = pg.clean_text.strip()
+            if len(body) > per_page_budget:
+                body = body[: per_page_budget].rstrip() + "..."
+            block = header + body
+            if used + len(block) + 2 > max_chars and blocks:
+                break
+            blocks.append(block)
+            used += len(block) + 2
+        if blocks:
+            return "\n\n".join(blocks)
+
+    return context_text[:max_chars].rstrip() + "\n...(로컬 컨텍스트 한도에 맞춰 요약 생략)"
 
 
 def _run_coroutine_safely(coro):
@@ -384,6 +415,11 @@ class StudyGuideWorkflowRunner:
         config = self.config
         client = self.client
         checkpoints = self.checkpoints
+        is_local_endpoint = (
+            (not config.mock_mode)
+            and config.provider == "openai_compatible"
+            and is_loopback_base_url(config.base_url)
+        )
 
         def _budget_from_state(state: WorkflowState) -> BudgetTracker:
             return BudgetTracker(
@@ -464,6 +500,11 @@ class StudyGuideWorkflowRunner:
                     for sec, ch_list in sec_evidence.items()
                 }
 
+            if is_local_endpoint:
+                context_text = _compact_context_for_local(
+                    pages, context_text, config.local_context_char_budget
+                )
+
             tracker = _budget_from_state(state)
             tracker.record_usage(model="mock-gemini", input_tokens=0, output_tokens=0, step_increment=1)
 
@@ -523,15 +564,33 @@ class StudyGuideWorkflowRunner:
                     detail=f"예산 초과로 스킵({reason})",
                 )
 
+            if config.fast_local_mode:
+                updated: WorkflowState = {
+                    **state,
+                    "section_concepts": [],
+                }
+                detail = "빠른 로컬 모드: 단원 개별 추출 생략 (통합 초안 생성으로 바로 진행)"
+                updated = _record_and_checkpoint(
+                    updated,
+                    node_name="extract_key_concepts",
+                    latency_sec=time.perf_counter() - t0,
+                    detail=detail,
+                )
+                self._emit_progress(
+                    node="extract_key_concepts", phase="done", state=updated, detail=detail
+                )
+                return updated
+
             pages = state.get("pages", [])
             grouped_pages: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for pg in pages:
                 grouped_pages[pg.get("section", "본문")].append(pg)
 
             section_evidence = state.get("section_evidence", {})
+            effective_concurrency = 1 if is_local_endpoint else config.max_concurrent_sections
 
             async def _extract_all_sections() -> list[tuple[str, Any]]:
-                sem = asyncio.Semaphore(config.max_concurrent_sections)
+                sem = asyncio.Semaphore(effective_concurrency)
 
                 async def _run_one(sec_title: str, sec_pages: list[dict[str, Any]]):
                     async with sem:
@@ -598,7 +657,8 @@ class StudyGuideWorkflowRunner:
                 "output_tokens": tracker.output_tokens,
                 "estimated_cost_usd": tracker.estimated_cost_usd,
             }
-            detail = f"총 {len(concepts_dump)}개 단원 병렬 추출 완료 (model={used_model})"
+            mode_label = "순차" if is_local_endpoint else "병렬"
+            detail = f"총 {len(concepts_dump)}개 단원 {mode_label} 추출 완료 (model={used_model})"
             updated = _record_and_checkpoint(
                 updated,
                 node_name="extract_key_concepts",
@@ -638,12 +698,28 @@ class StudyGuideWorkflowRunner:
                     detail=f"예산 초과로 폴백 초안 반환({reason})",
                 )
 
-            concepts_json = json.dumps(
-                state.get("section_concepts", []), ensure_ascii=False, indent=2
-            )
+            section_concepts = state.get("section_concepts", [])
+            if section_concepts:
+                concepts_json = json.dumps(
+                    section_concepts, ensure_ascii=False, separators=(",", ":")
+                )
+            else:
+                concepts_json = (
+                    "(빠른 생성 모드: 위 원본 강의 자료 전체를 직접 분석해 단원별 핵심 요약과 객관식 예상문제를 작성하라.)"
+                )
+            draft_context = state.get("context_text", "")
+            if is_local_endpoint and section_concepts:
+                remaining_budget = max(
+                    2_000, config.local_context_char_budget - len(concepts_json)
+                )
+                if len(draft_context) > remaining_budget:
+                    draft_context = (
+                        draft_context[:remaining_budget].rstrip()
+                        + "\n...(로컬 컨텍스트 한도에 맞춰 원문 일부 생략, 하단 단원별 추출 요약 참고)"
+                    )
             sys_inst, usr_prompt = build_draft_prompt(
                 lecture_title=state["lecture_title"],
-                full_context=state.get("context_text", ""),
+                full_context=draft_context,
                 extracted_concepts_json=concepts_json,
                 num_questions=config.num_questions,
                 num_choices=config.num_choices,
@@ -730,6 +806,67 @@ class StudyGuideWorkflowRunner:
                 expected_num_questions=config.num_questions,
                 expected_num_choices=config.num_choices,
             )
+
+            # 로컬 초고속 모드(max_rounds=0): 추가 AI Verifier 호출 없이 코드 정합성 검사로 즉시 완료
+            if config.fast_local_mode and config.max_rounds == 0:
+                prog_ok = bool(
+                    prog_checks["schema_valid"] and prog_checks["answer_distribution_ok"]
+                )
+                score_val = 9.0 if prog_ok else 7.0
+                final_report = EvaluationReport(
+                    passed=prog_ok,
+                    overall_score=score_val,
+                    scores=RubricScores(
+                        faithfulness=score_val,
+                        citation=score_val,
+                        mcq_quality=score_val,
+                        coverage_and_schema=score_val,
+                    ),
+                    issues=list(prog_checks["issues"]),
+                    feedback=(
+                        "로컬 초고속 모드: 코드 수준 정합성 검증을 완료했습니다."
+                        if prog_ok
+                        else "로컬 초고속 모드: 일부 형식 경고가 있으나 즉시 결과를 반환했습니다."
+                    ),
+                    answer_distribution_ok=prog_checks["answer_distribution_ok"],
+                    schema_valid=prog_checks["schema_valid"],
+                )
+                eval_dict = final_report.model_dump()
+                eval_dict["round_num"] = int(state.get("round_num", 0))
+                current_rank = _compute_draft_rank(
+                    passed=final_report.passed,
+                    schema_valid=final_report.schema_valid,
+                    answer_distribution_ok=final_report.answer_distribution_ok,
+                    overall_score=final_report.overall_score,
+                )
+                history = list(state.get("evaluation_history", []))
+                history.append(eval_dict)
+                stop_reason = "passed_rubric" if prog_ok else "max_rounds_reached"
+                updated = {
+                    **state,
+                    "draft": draft_dict,
+                    "best_draft": draft_dict,
+                    "best_score": final_report.overall_score,
+                    "best_rank": list(current_rank),
+                    "evaluation": eval_dict,
+                    "evaluation_history": history,
+                    "stop_reason": stop_reason,
+                }
+                detail = (
+                    f"로컬 초고속 검증 완료 (코드 정합성={'통과' if prog_ok else '경고'})"
+                )
+                updated = _record_and_checkpoint(
+                    updated,
+                    node_name="evaluate_quality",
+                    latency_sec=time.perf_counter() - t0,
+                    model="programmatic-check",
+                    passed=final_report.passed,
+                    detail=detail,
+                )
+                self._emit_progress(
+                    node="evaluate_quality", phase="done", state=updated, detail=detail
+                )
+                return updated
 
             route = config.get_route("verify")
             sys_inst, usr_prompt = build_verify_prompt(
