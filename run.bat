@@ -12,24 +12,28 @@ where python >nul 2>&1
 if errorlevel 1 goto :no_python
 
 if exist ".venv\Scripts\python.exe" goto :check_deps
-echo [1/3] Creating virtual environment in .venv...
+echo [1/4] Creating virtual environment in .venv...
 python -m venv .venv
 if errorlevel 1 goto :venv_fail
 
 :check_deps
 if exist ".venv\.deps_installed" goto :deps_ok
-echo [2/3] Installing required packages - first run only, ~30-60s...
+echo [2/4] Installing required packages - first run only, ~30-60s...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>&1
 ".venv\Scripts\pip.exe" install -r requirements.txt
 if errorlevel 1 goto :pip_fail
 type nul > ".venv\.deps_installed"
-goto :start_app
+goto :start_ollama
 
 :deps_ok
-echo [2/3] Dependencies already installed.
+echo [2/4] Dependencies already installed.
+
+:start_ollama
+echo [3/4] Checking Ollama local AI server...
+".venv\Scripts\python.exe" -m src.local_server
 
 :start_app
-echo [3/3] Starting Streamlit app at http://localhost:8501 ...
+echo [4/4] Starting Streamlit app at http://localhost:8501 ...
 echo Close this window or press Ctrl+C to stop the server.
 echo.
 

@@ -13,17 +13,20 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 if [ ! -x ".venv/bin/python" ]; then
-  echo "[1/3] 가상환경(.venv) 생성 중..."
+  echo "[1/4] 가상환경(.venv) 생성 중..."
   python3 -m venv .venv
 fi
 
 if [ ! -f ".venv/.deps_installed" ]; then
-  echo "[2/3] 필수 패키지 설치 중 (최초 1회만 소요)..."
+  echo "[2/4] 필수 패키지 설치 중 (최초 1회만 소요)..."
   .venv/bin/pip install -r requirements.txt
   touch .venv/.deps_installed
 else
-  echo "[2/3] 패키지 설치 완료됨 (바로 실행합니다)"
+  echo "[2/4] 패키지 설치 완료됨 (바로 실행합니다)"
 fi
 
-echo "[3/3] Streamlit 앱 실행 중... (http://localhost:8501)"
+echo "[3/4] 로컬 Ollama AI 서버 확인 및 자동 실행 중..."
+.venv/bin/python -m src.local_server || true
+
+echo "[4/4] Streamlit 앱 실행 중... (http://localhost:8501)"
 exec .venv/bin/streamlit run app.py

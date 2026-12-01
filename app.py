@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +37,7 @@ from src.llm_client import (
     is_loopback_base_url,
     validate_compatible_base_url,
 )
+from src.local_server import ensure_ollama_running, is_ollama_default_url
 from src.schemas import StudyGuideDraft
 from src.workflow import StudyGuideWorkflowRunner
 
@@ -78,9 +80,27 @@ STOP_REASON_LABELS: dict[str, str] = {
 }
 
 
+@st.cache_resource(show_spinner=False)
+def _auto_start_ollama_once() -> str:
+    """앱 프로세스 시작 시 로컬 Ollama 서버를 1회 자동 기동한다."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return "skipped_test"
+    return ensure_ollama_running(wait_timeout_sec=8.0).status
+
+
+def _ensure_ollama_for_url(base_url: str) -> None:
+    """로컬 기본 Ollama URL 호출 전 서버가 꺼져 있으면 자동으로 다시 실행한다."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    if is_ollama_default_url(base_url):
+        ensure_ollama_running(wait_timeout_sec=8.0)
+
+
 def _init_session_state() -> None:
     """Streamlit 세션 상태를 초기화한다 (API 키는 세션 메모리에만 유지)."""
     ensure_workspace_dirs()
+    if not os.getenv("PYTEST_CURRENT_TEST") and allow_local_base_url() and not is_external_deployment():
+        _auto_start_ollama_once()
     defaults: dict[str, Any] = {
         "last_result": None,
         "user_answers": {},
@@ -156,6 +176,7 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
             if allow_local_base_url() and is_loopback_base_url(base_url):
                 if st.button("설치된 로컬 모델 불러오기", use_container_width=True):
                     try:
+                        _ensure_ollama_for_url(base_url)
                         live_models = fetch_available_models(
                             provider="openai_compatible",
                             api_key="",
@@ -858,6 +879,9 @@ def main() -> None:
                             SAMPLE_LECTURE_MD.encode("utf-8"),
                         )
                     )
+
+                if local_mode or (not config.mock_mode and config.provider == "openai_compatible"):
+                    _ensure_ollama_for_url(config.base_url)
 
                 result = _execute_workflow_with_live_ui(
                     config=config,
