@@ -124,9 +124,11 @@ def build_draft_prompt(
 5. mcqs: **100% 객관식 예상문제** 정확히 {num_questions}문항 (각 문항은 정확히 {num_choices}개의 보기)
 
 [Constraints]
-- 예상문제는 서술형/단답형/OX 없이 **100% 객관식**으로만 출제한다.
+- 예상문제는 서술형/단답형/OX/True-False 없이 **100% {num_choices}지선다 객관식**으로만 출제한다.
+- **절대 금지**: `choices`에 `["True", "False"]`, `["O", "X"]`, `["예", "아니오"]` 같은 2지선다나 OX 보기를 넣지 마라. 모든 문항의 `choices` 배열은 반드시 서로 다른 **구체적인 한국어 문장/개념 보기 정확히 {num_choices}개**로 채워야 한다.
 - 문항 수는 정확히 {num_questions}개(`id`: 1 ~ {num_questions}), 각 문항의 `choices` 길이는 정확히 {num_choices}개여야 한다.
 - `answer_index`는 1부터 {num_choices} 사이의 정수이며, 특정 번호(예: 1번이나 2번)에 편향되지 않도록 전체 문항에 고르게 분산하라.
+- `difficulty`는 반드시 `"하"`, `"중"`, `"상"` 중 하나만 사용하라.
 - 각 문항은 명확한 단일 정답을 가져야 하며, 오답 선지는 강의 자료 내 혼동하기 쉬운 개념(오개념)이나 조건 변형으로 정교하게 구성하라.
 - `explanation`에는 (1) 정답인 근거, (2) 주요 오답 선지가 틀린 이유, (3) 출처 `[파일명, p.XX]`를 반드시 포함하라.
 - 난이도(`하`, `중`, `상`)와 출제 단원(`topic`)을 강의 전반에 걸쳐 고르게 배분하라.
@@ -183,7 +185,7 @@ def build_draft_prompt(
 <input>
 강의명: {lecture_title}
 요구 문항 수: {num_questions}
-문항당 보기 수: {num_choices}
+문항당 보기 수: {num_choices} (모든 문항의 choices 배열 길이 = {num_choices}, True/False·OX 보기 절대 금지)
 </input>"""
     return WRITER_SYSTEM_INSTRUCTION, user_prompt
 
@@ -291,7 +293,8 @@ Verifier가 지적한 모든 `issues`와 `feedback`을 100% 반영하여 완성�
 
 [Constraints]
 - 기존 초안에서 이미 우수한 부분(정확한 단원 요약, 근거 있는 용어)은 유지하면서 지적된 결함만 정밀하게 보완하라.
-- 문항 수는 정확히 {num_questions}개(`id`: 1~{num_questions}), 보기 수는 정확히 {num_choices}개로 유지하라.
+- 문항 수는 정확히 {num_questions}개(`id`: 1~{num_questions}), 보기 수는 정확히 {num_choices}개로 유지하라 (True/False·OX 등 2지선다 절대 금지).
+- `difficulty`는 반드시 `"하"`, `"중"`, `"상"` 중 하나만 사용하라.
 - 정답 번호(`answer_index`) 편향이 지적된 경우 보기 순서를 재배열하고 `answer_index`와 `explanation`을 일관되게 갱신하라.
 - 모든 핵심 요약, 용어, 오개념, 문항 해설에 실제 <context>의 `[파일명, p.XX]` 출처를 명시하라.
 - 외부 지식/환각을 절대 추가하지 마라.

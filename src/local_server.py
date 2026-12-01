@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -9,16 +10,20 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from src.config import allow_local_base_url, is_external_deployment
+from src.config import LOCAL_RECOMMENDED_MODELS, allow_local_base_url, is_external_deployment
 
 OLLAMA_DEFAULT_HOST = "127.0.0.1"
 OLLAMA_DEFAULT_PORT = 11434
+OLLAMA_DEFAULT_BASE_URL = f"http://localhost:{OLLAMA_DEFAULT_PORT}/v1"
 OLLAMA_HEALTH_URL = f"http://{OLLAMA_DEFAULT_HOST}:{OLLAMA_DEFAULT_PORT}/api/tags"
+LM_STUDIO_DEFAULT_BASE_URL = "http://localhost:1234/v1"
+LM_STUDIO_MODELS_URL = "http://127.0.0.1:1234/v1/models"
+_EMBED_SKIP_KEYWORDS = ("embed", "rerank", "whisper", "tts", "clip")
 
 OllamaStartStatus = Literal[
     "already_running",
@@ -169,6 +174,111 @@ def ensure_ollama_running(
         message="Ollama 서버 시작을 요청했습니다 (백그라운드에서 초기화 중).",
         executable=ollama_exe,
     )
+
+
+@dataclass(frozen=True)
+class OptimalLocalConfig:
+    """로컬 AI 모드용 자동 선택된 최적 서버·모델 설정."""
+
+    runtime_label: str
+    base_url: str
+    model: str
+    detected_models: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _fetch_json_no_proxy(url: str, timeout_sec: float = 1.5) -> dict | None:
+    """프록시를 우회해 로컬 엔드포인트의 JSON 응답을 조회한다."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            if not (200 <= getattr(resp, "status", 200) < 300):
+                return None
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def _filter_chat_models(model_names: list[str]) -> list[str]:
+    """임베딩·음성 등 비생성 모델을 제외한 채팅 모델 목록만 반환한다."""
+    result: list[str] = []
+    for name in model_names:
+        clean = (name or "").strip()
+        if not clean:
+            continue
+        lowered = clean.lower()
+        if any(skip in lowered for skip in _EMBED_SKIP_KEYWORDS):
+            continue
+        if clean not in result:
+            result.append(clean)
+    return result
+
+
+def pick_optimal_local_model(installed_models: list[str]) -> str:
+    """설치된 로컬 모델 목록 중 한국어 요약·객관식 생성에 최적인 모델을 우선순위대로 고른다."""
+    candidates = _filter_chat_models(installed_models)
+    if not candidates:
+        return LOCAL_RECOMMENDED_MODELS[0]
+
+    for preferred in LOCAL_RECOMMENDED_MODELS:
+        if preferred in candidates:
+            return preferred
+        pref_lower = preferred.lower()
+        for cand in candidates:
+            if cand.lower() == pref_lower or cand.lower().startswith(f"{pref_lower}-"):
+                return cand
+
+    return candidates[0]
+
+
+def resolve_optimal_local_settings(*, probe_live: bool = True) -> OptimalLocalConfig:
+    """로컬 AI 모드에서 사용할 최적의 런타임·URL·모델을 자동 결정한다."""
+    default_model = LOCAL_RECOMMENDED_MODELS[0]
+    default_cfg = OptimalLocalConfig(
+        runtime_label="Ollama",
+        base_url=OLLAMA_DEFAULT_BASE_URL,
+        model=default_model,
+    )
+    if not probe_live or is_external_deployment() or not allow_local_base_url():
+        return default_cfg
+
+    # 1순위: Ollama (기본 localhost:11434)
+    ollama_data = _fetch_json_no_proxy(OLLAMA_HEALTH_URL, timeout_sec=1.5)
+    if ollama_data is not None:
+        raw_models = [
+            str(item.get("name", "")).strip()
+            for item in ollama_data.get("models", [])
+            if isinstance(item, dict)
+        ]
+        chat_models = _filter_chat_models(raw_models)
+        if chat_models:
+            return OptimalLocalConfig(
+                runtime_label="Ollama",
+                base_url=OLLAMA_DEFAULT_BASE_URL,
+                model=pick_optimal_local_model(chat_models),
+                detected_models=tuple(chat_models),
+            )
+
+    # 2순위: LM Studio (localhost:1234)
+    lms_data = _fetch_json_no_proxy(LM_STUDIO_MODELS_URL, timeout_sec=1.0)
+    if lms_data is not None:
+        raw_models = [
+            str(item.get("id", "")).strip()
+            for item in lms_data.get("data", [])
+            if isinstance(item, dict)
+        ]
+        chat_models = _filter_chat_models(raw_models)
+        if chat_models:
+            return OptimalLocalConfig(
+                runtime_label="LM Studio",
+                base_url=LM_STUDIO_DEFAULT_BASE_URL,
+                model=pick_optimal_local_model(chat_models),
+                detected_models=tuple(chat_models),
+            )
+
+    return default_cfg
 
 
 def main() -> int:

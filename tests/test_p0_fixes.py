@@ -1048,7 +1048,7 @@ def test_apptest_requires_lecture_title_before_generation() -> None:
 
 
 def test_apptest_local_ai_model_mode() -> None:
-    """로컬 AI 모델 모드 전환, 런타임 프리셋, 모델 동기화, 비루프백 차단을 검증한다."""
+    """로컬 AI 모델 모드에서는 런타임/URL/모델 선택 창 없이 최적 옵션이 자동 적용되고 생성 속도 창만 유지된다."""
     at = AppTest.from_file(str(PROJECT_ROOT / "app.py"))
     at.run(timeout=15)
     assert not at.exception
@@ -1057,35 +1057,26 @@ def test_apptest_local_ai_model_mode() -> None:
     at.sidebar.radio[0].set_value("로컬 AI 모델 모드").run(timeout=15)
     assert not at.exception
 
-    # API 키 입력칸이 노출되지 않고 로컬 전용 설정(Ollama 기본, qwen2.5:7b)이 표시됨
+    # API 키 입력칸 및 런타임/서버 URL/로컬 모델 선택 창이 모두 제거됨
     assert not any("API_KEY" in t.label for t in at.sidebar.text_input)
-    assert at.sidebar.selectbox(key="local_runtime_preset").value == "Ollama (기본)"
-    ollama_url = "http://localhost:11434/v1"
-    assert at.sidebar.text_input(key="local_base_url_Ollama (기본)").value == ollama_url
-    assert at.sidebar.selectbox(key=f"local_primary_model_Ollama (기본)_{ollama_url}").value == "qwen2.5:7b"
-    assert any("로컬 AI 모델 모드" in info.value and "qwen2.5:7b" in info.value for info in at.info)
+    assert not any("로컬 서버 URL" in t.label for t in at.sidebar.text_input)
+    assert len(at.sidebar.selectbox) == 0
 
-    # 로컬 모델 변경 시 단계별 기본 모델과 상단 배너가 함께 동기화됨
-    at.sidebar.selectbox(key=f"local_primary_model_Ollama (기본)_{ollama_url}").set_value("gemma3:12b").run(timeout=15)
+    # 로컬 생성 속도 창은 유지되며, 최적 기본값(localhost:11434/v1, qwen2.5:7b)이 자동 적용됨
+    speed_radio = at.sidebar.radio(key="local_speed_profile")
+    assert speed_radio.value.startswith("초고속")
+    assert any(
+        "로컬 AI 모델 모드" in info.value
+        and "http://localhost:11434/v1" in info.value
+        and "qwen2.5:7b" in info.value
+        and "초고속" in info.value
+        for info in at.info
+    )
+
+    # 로컬 생성 속도 변경 시 상단 안내 배너가 동기화됨
+    speed_radio.set_value("균형 (AI 검증 1회, 약 1.5~2분)").run(timeout=15)
     assert not at.exception
-    assert any("gemma3:12b" in info.value for info in at.info)
-
-    # LM Studio 런타임 전환 시 Base URL이 1234 포트로 변경됨
-    at.sidebar.selectbox(key="local_runtime_preset").set_value("LM Studio").run(timeout=15)
-    assert not at.exception
-    assert at.sidebar.text_input(key="local_base_url_LM Studio").value == "http://localhost:1234/v1"
-
-    # 로컬 모드에서 외부 URL 입력 시 경고 및 실행 차단
-    at.sidebar.text_input(key="local_base_url_LM Studio").set_value("https://example.com/v1").run(timeout=15)
-    assert any("localhost" in w.value for w in at.sidebar.warning)
-
-    title_input = next(t for t in at.text_input if "강의명" in t.label)
-    title_input.set_value("네트워크 1장")
-    run_btn = next(b for b in at.button if "요점정리 및 예상문제 생성" in b.label)
-    run_btn.click().run(timeout=15)
-    assert not at.exception
-    assert at.session_state["last_result"] is None
-    assert any("localhost" in e.value for e in at.error)
+    assert any("균형" in info.value for info in at.info)
 
 
 def test_local_fast_mode_timeout_and_context_compaction(tmp_path: Path) -> None:

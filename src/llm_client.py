@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 from urllib.parse import urlparse
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from src.config import (
     PROVIDER_LABELS,
@@ -419,6 +419,85 @@ def extract_json_object_text(raw_text: str) -> str:
     if first != -1 and last != -1 and last > first:
         return text[first : last + 1]
     return text
+
+
+_DIFFICULTY_ALIASES: dict[str, str] = {
+    "하": "하",
+    "easy": "하",
+    "low": "하",
+    "초급": "하",
+    "쉬움": "하",
+    "기초": "하",
+    "중": "중",
+    "medium": "중",
+    "mid": "중",
+    "normal": "중",
+    "중급": "중",
+    "보통": "중",
+    "상": "상",
+    "hard": "상",
+    "high": "상",
+    "고급": "상",
+    "어려움": "상",
+    "심화": "상",
+}
+
+
+def _normalize_structured_payload(payload: Any) -> Any:
+    """로컬 모델의 사소한 표기 편차(난이도 영문 표기, page=0 등)만 안전하게 정규화한다."""
+    if not isinstance(payload, dict):
+        return payload
+
+    def _fix_citation(cit: Any) -> None:
+        if isinstance(cit, dict):
+            page = cit.get("page")
+            if isinstance(page, int) and page < 1:
+                cit["page"] = 1
+
+    mcqs = payload.get("mcqs")
+    if isinstance(mcqs, list):
+        for mcq in mcqs:
+            if not isinstance(mcq, dict):
+                continue
+            raw_diff = str(mcq.get("difficulty", "")).strip().lower()
+            if raw_diff in _DIFFICULTY_ALIASES:
+                mcq["difficulty"] = _DIFFICULTY_ALIASES[raw_diff]
+            _fix_citation(mcq.get("citation"))
+
+    for key in ("glossary", "misconceptions"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    _fix_citation(item.get("citation"))
+
+    sections = payload.get("section_summaries")
+    if isinstance(sections, list):
+        for sec in sections:
+            if isinstance(sec, dict) and isinstance(sec.get("citations"), list):
+                for cit in sec["citations"]:
+                    _fix_citation(cit)
+
+    return payload
+
+
+def _format_validation_error_summary(exc: Exception, max_items: int = 8) -> str:
+    """Pydantic ValidationError를 모델 재수정용 간결한 오류 요약 문자열로 변환한다."""
+    if isinstance(exc, ValidationError):
+        lines: list[str] = []
+        for err in exc.errors()[:max_items]:
+            loc = ".".join(str(part) for part in err.get("loc", ()))
+            msg = err.get("msg", "")
+            inp = err.get("input")
+            inp_preview = repr(inp)
+            if len(inp_preview) > 80:
+                inp_preview = inp_preview[:77] + "..."
+            lines.append(f"- {loc}: {msg} (입력값={inp_preview})")
+        total = len(exc.errors())
+        if total > max_items:
+            lines.append(f"- ... 외 {total - max_items}건 추가 스키마 오류")
+        return "\n".join(lines)
+    return str(exc)[:600]
 
 
 def _build_gemini_thinking_config(
@@ -890,7 +969,7 @@ class MultiProviderStructuredClient:
                 ):
                     raise
 
-        # 2) OpenAI 호환 API / 폴백: JSON 모드 + 스키마 지시 + Pydantic 검증
+        # 2) OpenAI 호환 API / 폴백: JSON 모드 + 스키마 지시 + Pydantic 검증 (+ 스키마 오류 자동 복구 재시도)
         schema_json = json.dumps(
             response_schema.model_json_schema(), ensure_ascii=False
         )
@@ -901,65 +980,105 @@ class MultiProviderStructuredClient:
                 "content": (
                     f"{user_prompt}\n\n"
                     f"[엄격한 JSON 스키마 규격]\n"
-                    f"반드시 아래 JSON Schema에 정확히 일치하는 단일 JSON 객체만 출력하라:\n"
+                    f"반드시 아래 JSON Schema에 정확히 일치하는 단일 JSON 객체만 출력하라.\n"
+                    f"(객관식 문항이 포함된 경우 모든 choices 배열은 True/False·OX가 아닌 4개 또는 5개의 한국어 객관식 선지로 작성해야 한다):\n"
                     f"{schema_json}"
                 ),
             },
         ]
         create_kwargs: dict[str, Any] = {
             "model": model,
-            "messages": json_messages,
+            "messages": list(json_messages),
             "response_format": {"type": "json_object"},
         }
         if not is_reasoning_model:
             create_kwargs["temperature"] = temperature
 
-        try:
-            completion = self._client.chat.completions.create(**create_kwargs)
-        except Exception as exc:
-            # 일부 호환 엔드포인트가 response_format=json_object 미지원 시 제거 후 1회 재시도
-            if "response_format" in str(exc).lower():
-                create_kwargs.pop("response_format", None)
+        max_repair_attempts = 2
+        total_in_tok = 0
+        total_out_tok = 0
+        last_validation_exc: Exception | None = None
+
+        for repair_attempt in range(max_repair_attempts + 1):
+            try:
                 completion = self._client.chat.completions.create(**create_kwargs)
-            else:
-                raise
+            except Exception as exc:
+                # 일부 호환 엔드포인트가 response_format=json_object 미지원 시 제거 후 1회 재시도
+                if "response_format" in str(exc).lower():
+                    create_kwargs.pop("response_format", None)
+                    completion = self._client.chat.completions.create(**create_kwargs)
+                else:
+                    raise
 
-        choices = getattr(completion, "choices", None) or []
-        if not choices:
-            raise RuntimeError(
-                f"OpenAI 호환 API 응답에 choices가 비어 있습니다 (model={model})."
-            )
-        first_choice = choices[0]
-        finish_reason = getattr(first_choice, "finish_reason", None)
-        if finish_reason == "length":
-            raise ValueError(
-                f"모델 응답이 최대 출력 토큰 한도(finish_reason=length)로 잘렸습니다 "
-                f"(model={model}). 문항 수를 줄여 다시 시도해 주세요."
-            )
-        if finish_reason == "content_filter":
-            raise ValueError(
-                f"안전 필터에 의해 응답이 중단되었습니다 "
-                f"(finish_reason=content_filter, model={model})."
-            )
-        message = getattr(first_choice, "message", None)
-        refusal = getattr(message, "refusal", None)
-        if refusal:
-            raise ValueError(f"모델이 응답을 거절했습니다 (refusal={refusal}).")
+            choices = getattr(completion, "choices", None) or []
+            if not choices:
+                raise RuntimeError(
+                    f"OpenAI 호환 API 응답에 choices가 비어 있습니다 (model={model})."
+                )
+            first_choice = choices[0]
+            finish_reason = getattr(first_choice, "finish_reason", None)
+            if finish_reason == "length":
+                raise ValueError(
+                    f"모델 응답이 최대 출력 토큰 한도(finish_reason=length)로 잘렸습니다 "
+                    f"(model={model}). 문항 수를 줄여 다시 시도해 주세요."
+                )
+            if finish_reason == "content_filter":
+                raise ValueError(
+                    f"안전 필터에 의해 응답이 중단되었습니다 "
+                    f"(finish_reason=content_filter, model={model})."
+                )
+            message = getattr(first_choice, "message", None)
+            refusal = getattr(message, "refusal", None)
+            if refusal:
+                raise ValueError(f"모델이 응답을 거절했습니다 (refusal={refusal}).")
 
-        content = getattr(message, "content", None) or ""
-        parsed_obj = response_schema.model_validate_json(
-            extract_json_object_text(content)
-        )
-        usage = getattr(completion, "usage", None)
-        in_tok = int(
-            getattr(usage, "prompt_tokens", 0)
-            or estimate_tokens(system_instruction + user_prompt)
-        )
-        out_tok = int(
-            getattr(usage, "completion_tokens", 0)
-            or estimate_tokens(parsed_obj.model_dump_json())
-        )
-        return parsed_obj, in_tok, out_tok
+            content = getattr(message, "content", None) or ""
+            usage = getattr(completion, "usage", None)
+            call_in_tok = int(
+                getattr(usage, "prompt_tokens", 0)
+                or estimate_tokens(system_instruction + user_prompt)
+            )
+            call_out_tok = int(
+                getattr(usage, "completion_tokens", 0)
+                or estimate_tokens(content)
+            )
+            total_in_tok += call_in_tok
+            total_out_tok += call_out_tok
+
+            try:
+                json_text = extract_json_object_text(content)
+                raw_payload = json.loads(json_text)
+                normalized_payload = _normalize_structured_payload(raw_payload)
+                parsed_obj = response_schema.model_validate(normalized_payload)
+                return parsed_obj, total_in_tok, total_out_tok
+            except (ValidationError, json.JSONDecodeError, ValueError) as exc:
+                last_validation_exc = exc
+                if repair_attempt >= max_repair_attempts:
+                    raise
+                err_summary = _format_validation_error_summary(exc)
+                choices_hint = ""
+                if "choices" in err_summary or "too_short" in err_summary:
+                    choices_hint = (
+                        "\n[핵심 수정 사항] 모든 객관식 문항(mcqs)의 `choices`는 절대 `['True', 'False']`나 "
+                        "2지선다/OX로 작성하지 말고, 반드시 4개(또는 요구된 5개)의 서로 다른 한국어 객관식 선지 문장으로 "
+                        "재작성하고 `answer_index`를 1~보기수 사이 정수로 맞춰라."
+                    )
+                prev_snippet = content if len(content) <= 14_000 else content[:14_000]
+                repair_prompt = (
+                    "방금 출력한 JSON이 필수 스키마 검증에 실패했습니다:\n"
+                    f"{err_summary}"
+                    f"{choices_hint}\n\n"
+                    "기존에 정상 작성된 요약·용어·오개념 내용은 유지하면서, 위 오류를 모두 수정한 "
+                    "완전한 단일 JSON 객체만 다시 출력하라."
+                )
+                create_kwargs["messages"] = [
+                    *json_messages,
+                    {"role": "assistant", "content": prev_snippet},
+                    {"role": "user", "content": repair_prompt},
+                ]
+
+        assert last_validation_exc is not None
+        raise last_validation_exc
 
     def _call_anthropic(
         self,

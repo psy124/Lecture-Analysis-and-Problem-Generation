@@ -11,8 +11,6 @@ from typing import Any
 import streamlit as st
 
 from src.config import (
-    LOCAL_LLM_PRESETS,
-    LOCAL_RECOMMENDED_MODELS,
     MAX_TOTAL_UPLOAD_SIZE_MB,
     MAX_UPLOAD_FILE_SIZE_MB,
     OPENAI_COMPATIBLE_PRESETS,
@@ -37,7 +35,11 @@ from src.llm_client import (
     is_loopback_base_url,
     validate_compatible_base_url,
 )
-from src.local_server import ensure_ollama_running, is_ollama_default_url
+from src.local_server import (
+    ensure_ollama_running,
+    is_ollama_default_url,
+    resolve_optimal_local_settings,
+)
 from src.schemas import StudyGuideDraft
 from src.workflow import StudyGuideWorkflowRunner
 
@@ -137,85 +139,28 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
         base_url = ""
         preset_default_model = ""
         effective_api_key = ""
-        local_model_cache_key = ""
-        local_selected_model = ""
         fast_local_mode = False
         max_rounds = 3
 
         if local_mode:
-            # 2-A) 로컬 AI 모델 전용 설정 (API 키 불필요)
-            st.subheader("로컬 AI 서버 & 모델")
-            st.caption("API 키 없이 내 PC의 로컬 AI 서버(Ollama / LM Studio)로 오프라인 실행합니다.")
+            # 2-A) 로컬 AI 모델 전용 설정 (최적 서버·모델 자동 선택, 속도만 사용자 선택)
+            st.subheader("로컬 AI 설정")
             provider: ProviderName = "openai_compatible"
-            preset_name = st.selectbox(
-                "로컬 런타임",
-                options=list(LOCAL_LLM_PRESETS.keys()),
-                index=0,
-                key="local_runtime_preset",
+            optimal_local = resolve_optimal_local_settings(
+                probe_live=not bool(os.getenv("PYTEST_CURRENT_TEST"))
             )
-            preset_url, preset_default_model = LOCAL_LLM_PRESETS[preset_name]
-            base_url = st.text_input(
-                "로컬 서버 URL",
-                value=preset_url,
-                key=f"local_base_url_{preset_name}",
-                placeholder="http://localhost:11434/v1",
-            ).strip()
+            base_url = optimal_local.base_url
+            preset_default_model = optimal_local.model
+            st.caption(
+                f"API 키 없이 최적의 로컬 AI 환경({optimal_local.runtime_label} · `{optimal_local.model}`)으로 "
+                "자동 실행됩니다."
+            )
 
             if is_external_deployment() and is_loopback_base_url(base_url):
                 st.warning(
                     "외부 네트워크 배포 모드(`EXTERNAL_DEPLOYMENT=true`)에서는 보안(SSRF 차단)을 위해 "
                     "로컬(localhost/127.0.0.1/::1) 서버 호출이 차단됩니다."
                 )
-            elif base_url and not is_loopback_base_url(base_url):
-                st.warning(
-                    "로컬 AI 모델 모드에서는 `localhost` / `127.0.0.1` 주소만 사용할 수 있습니다. "
-                    "외부 서버는 `실제 AI API 모드`를 선택해 주세요."
-                )
-
-            local_model_cache_key = f"local::{preset_name}::{base_url}"
-            if allow_local_base_url() and is_loopback_base_url(base_url):
-                if st.button("설치된 로컬 모델 불러오기", use_container_width=True):
-                    try:
-                        _ensure_ollama_for_url(base_url)
-                        live_models = fetch_available_models(
-                            provider="openai_compatible",
-                            api_key="",
-                            base_url=base_url,
-                        )
-                        if live_models:
-                            st.session_state["available_models_by_provider"][
-                                local_model_cache_key
-                            ] = live_models
-                            st.success(f"설치된 로컬 모델 {len(live_models)}개를 불러왔습니다.")
-                        else:
-                            st.warning(
-                                "설치된 로컬 모델이 없습니다. 터미널에서 `ollama pull qwen2.5:7b` 등으로 모델을 먼저 설치해 주세요."
-                            )
-                    except Exception as exc:
-                        safe_err = redact_sensitive_text(str(exc))
-                        st.error(
-                            f"로컬 모델 목록 조회 실패: {safe_err} "
-                            "(Ollama 또는 LM Studio 서버가 실행 중인지 확인해 주세요.)"
-                        )
-
-            local_options = list(
-                st.session_state["available_models_by_provider"].get(
-                    local_model_cache_key, LOCAL_RECOMMENDED_MODELS
-                )
-            )
-            local_default_idx = (
-                local_options.index(preset_default_model)
-                if preset_default_model in local_options
-                else 0
-            )
-            local_selected_model = st.selectbox(
-                "로컬 모델 선택",
-                options=local_options,
-                index=local_default_idx,
-                key=f"local_primary_model_{preset_name}_{base_url}",
-                help="선택한 모델이 모든 단계의 기본 모델로 적용되며, 하단 '단계별 모델 설정'에서 단계별 변경도 가능합니다.",
-            )
-            preset_default_model = local_selected_model
 
             local_speed_choice = st.radio(
                 "로컬 생성 속도",
@@ -337,15 +282,16 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
         )
         num_choices = 4 if choice_label == "4지선다" else 5
 
-        st.divider()
-
-        # 4) 모델 라우팅 설정
-        st.subheader("모델 라우팅 설정")
-        with st.expander("단계별 모델 / Thinking 설정", expanded=False):
-            if local_mode:
-                model_cache_key = local_model_cache_key
-                model_widget_scope = f"local_{preset_name}_{base_url}_{local_selected_model}"
-            else:
+        # 4) 모델 라우팅 설정 (로컬 AI 모드에서는 자동 최적 모델 적용)
+        if local_mode:
+            light_model = standard_model = verifier_model = preset_default_model
+            light_thinking = "low"
+            standard_thinking = "medium"
+            verifier_thinking = "high"
+        else:
+            st.divider()
+            st.subheader("모델 라우팅 설정")
+            with st.expander("단계별 모델 / Thinking 설정", expanded=False):
                 model_cache_key = (
                     f"{provider}::{preset_name}::{base_url}"
                     if provider == "openai_compatible"
@@ -357,106 +303,101 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
                     else provider
                 )
 
-            can_fetch = (not mock_mode) and (not local_mode) and (
-                bool(effective_api_key)
-                or (
-                    provider == "openai_compatible"
-                    and allow_local_base_url()
-                    and is_loopback_base_url(base_url)
+                can_fetch = (not mock_mode) and (
+                    bool(effective_api_key)
+                    or (
+                        provider == "openai_compatible"
+                        and allow_local_base_url()
+                        and is_loopback_base_url(base_url)
+                    )
                 )
-            )
-            if can_fetch:
-                if st.button("내 API 키의 사용 가능 모델 불러오기", use_container_width=True):
-                    try:
-                        live_models = fetch_available_models(
-                            provider=provider,
-                            api_key=effective_api_key,
-                            base_url=base_url,
-                        )
-                        if live_models:
-                            st.session_state["available_models_by_provider"][
-                                model_cache_key
-                            ] = live_models
-                            st.success(f"사용 가능한 모델 {len(live_models)}개를 불러왔습니다.")
-                        else:
-                            st.warning("조회된 모델이 없어 기본 프리셋을 유지합니다.")
-                    except Exception as exc:
-                        safe_err = redact_sensitive_text(str(exc), [effective_api_key])
-                        st.error(f"모델 목록 조회 실패: {safe_err}")
+                if can_fetch:
+                    if st.button("내 API 키의 사용 가능 모델 불러오기", use_container_width=True):
+                        try:
+                            live_models = fetch_available_models(
+                                provider=provider,
+                                api_key=effective_api_key,
+                                base_url=base_url,
+                            )
+                            if live_models:
+                                st.session_state["available_models_by_provider"][
+                                    model_cache_key
+                                ] = live_models
+                                st.success(f"사용 가능한 모델 {len(live_models)}개를 불러왔습니다.")
+                            else:
+                                st.warning("조회된 모델이 없어 기본 프리셋을 유지합니다.")
+                        except Exception as exc:
+                            safe_err = redact_sensitive_text(str(exc), [effective_api_key])
+                            st.error(f"모델 목록 조회 실패: {safe_err}")
 
-            fallback_models = LOCAL_RECOMMENDED_MODELS if local_mode else PROVIDER_MODELS[provider]
-            model_options: list[str] = list(
-                st.session_state["available_models_by_provider"].get(
-                    model_cache_key, fallback_models
+                model_options: list[str] = list(
+                    st.session_state["available_models_by_provider"].get(
+                        model_cache_key, PROVIDER_MODELS[provider]
+                    )
                 )
-            )
-            if preset_default_model and preset_default_model not in model_options:
-                model_options.insert(0, preset_default_model)
+                if preset_default_model and preset_default_model not in model_options:
+                    model_options.insert(0, preset_default_model)
 
-            def_light, def_std, def_ver = PROVIDER_DEFAULT_ROUTES[provider]
-            if preset_default_model:
-                def_light = def_std = def_ver = preset_default_model
+                def_light, def_std, def_ver = PROVIDER_DEFAULT_ROUTES[provider]
+                if preset_default_model:
+                    def_light = def_std = def_ver = preset_default_model
 
-            def _pick_default(preferred: str, fallback_idx: int) -> int:
-                if preferred in model_options:
-                    return model_options.index(preferred)
-                return min(fallback_idx, len(model_options) - 1)
+                def _pick_default(preferred: str, fallback_idx: int) -> int:
+                    if preferred in model_options:
+                        return model_options.index(preferred)
+                    return min(fallback_idx, len(model_options) - 1)
 
-            custom_model = ""
-            if provider == "openai_compatible":
-                custom_model = st.text_input(
-                    "직접 모델명 입력 (선택 — 입력 시 전 단계 적용)",
-                    value="",
-                    key=f"custom_model_{model_widget_scope}",
-                    placeholder=(
-                        "예: qwen2.5:7b, gemma3:12b, exaone3.5:7.8b"
-                        if local_mode
-                        else "예: deepseek-chat, openai/gpt-4.1-mini"
-                    ),
-                ).strip()
+                custom_model = ""
+                if provider == "openai_compatible":
+                    custom_model = st.text_input(
+                        "직접 모델명 입력 (선택 — 입력 시 전 단계 적용)",
+                        value="",
+                        key=f"custom_model_{model_widget_scope}",
+                        placeholder="예: deepseek-chat, openai/gpt-4.1-mini",
+                    ).strip()
 
-            light_model = st.selectbox(
-                "경량 모델 (단원 추출/요약)",
-                options=model_options,
-                index=_pick_default(def_light, 0),
-                key=f"light_model_{model_widget_scope}",
-            )
-            standard_model = st.selectbox(
-                "일반 모델 (요약 통합/객관식 출제)",
-                options=model_options,
-                index=_pick_default(def_std, 0),
-                key=f"std_model_{model_widget_scope}",
-            )
-            verifier_model = st.selectbox(
-                "검증 모델 (독립 Verifier)",
-                options=model_options,
-                index=_pick_default(def_ver, 0),
-                key=f"ver_model_{model_widget_scope}",
-            )
-
-            if custom_model:
-                light_model = standard_model = verifier_model = custom_model
-
-            if provider == "gemini":
-                light_thinking = st.selectbox(
-                    "경량 Thinking Level (Gemini)",
-                    options=THINKING_LEVELS,
-                    index=THINKING_LEVELS.index("low"),
+                light_model = st.selectbox(
+                    "경량 모델 (단원 추출/요약)",
+                    options=model_options,
+                    index=_pick_default(def_light, 0),
+                    key=f"light_model_{model_widget_scope}",
                 )
-                standard_thinking = st.selectbox(
-                    "일반 Thinking Level (Gemini)",
-                    options=THINKING_LEVELS,
-                    index=THINKING_LEVELS.index("medium"),
+                standard_model = st.selectbox(
+                    "일반 모델 (요약 통합/객관식 출제)",
+                    options=model_options,
+                    index=_pick_default(def_std, 0),
+                    key=f"std_model_{model_widget_scope}",
                 )
-                verifier_thinking = st.selectbox(
-                    "검증 Thinking Level (Gemini)",
-                    options=THINKING_LEVELS,
-                    index=THINKING_LEVELS.index("high"),
+                verifier_model = st.selectbox(
+                    "검증 모델 (독립 Verifier)",
+                    options=model_options,
+                    index=_pick_default(def_ver, 0),
+                    key=f"ver_model_{model_widget_scope}",
                 )
-            else:
-                light_thinking = "low"
-                standard_thinking = "medium"
-                verifier_thinking = "high"
+
+                if custom_model:
+                    light_model = standard_model = verifier_model = custom_model
+
+                if provider == "gemini":
+                    light_thinking = st.selectbox(
+                        "경량 Thinking Level (Gemini)",
+                        options=THINKING_LEVELS,
+                        index=THINKING_LEVELS.index("low"),
+                    )
+                    standard_thinking = st.selectbox(
+                        "일반 Thinking Level (Gemini)",
+                        options=THINKING_LEVELS,
+                        index=THINKING_LEVELS.index("medium"),
+                    )
+                    verifier_thinking = st.selectbox(
+                        "검증 Thinking Level (Gemini)",
+                        options=THINKING_LEVELS,
+                        index=THINKING_LEVELS.index("high"),
+                    )
+                else:
+                    light_thinking = "low"
+                    standard_thinking = "medium"
+                    verifier_thinking = "high"
 
     config = PipelineConfig(
         mock_mode=mock_mode,
