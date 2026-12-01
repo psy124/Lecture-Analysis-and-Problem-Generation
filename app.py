@@ -29,7 +29,7 @@ from src.config import (
     is_external_deployment,
 )
 from src.exporter import CHOICE_SYMBOLS
-from src.harness import redact_sensitive_text, save_uploaded_input
+from src.harness import CheckpointManager, redact_sensitive_text, save_uploaded_input
 from src.llm_client import (
     fetch_available_models,
     is_loopback_base_url,
@@ -709,6 +709,102 @@ def _render_tab_logs_and_quality(result: dict[str, Any]) -> None:
         st.info("기록된 단계 로그가 없습니다.")
 
 
+def _format_history_label(item: dict[str, Any]) -> str:
+    """히스토리 드롭다운에 표시할 사람이 읽기 쉬운 요약 라벨을 생성한다."""
+    sources = item.get("source_names") or []
+    source_str = ", ".join(sources)
+    if len(source_str) > 36:
+        source_str = source_str[:33] + "..."
+    source_part = f" · {source_str}" if source_str else ""
+    model = item.get("model") or ""
+    model_part = f" · {model}" if model else ""
+    return (
+        f"[{item.get('display_time', '-')}] {item.get('lecture_title', '제목 없음')} — "
+        f"{item.get('num_questions', 0)}문항({item.get('num_choices', 4)}지선다)"
+        f"{source_part}{model_part}"
+    )
+
+
+def _render_history_loader() -> None:
+    """로컬 환경에서 이전 생성 기록(체크포인트)을 조회·불러오기·삭제하는 UI 섹션."""
+    if is_external_deployment():
+        return
+
+    cm = CheckpointManager()
+    history_items = cm.list_history(limit=30)
+    header_label = (
+        f"이전 생성 기록 불러오기 ({len(history_items)}건)"
+        if history_items
+        else "이전 생성 기록 불러오기"
+    )
+
+    with st.expander(header_label, expanded=False):
+        if not history_items:
+            st.caption("아직 저장된 생성 기록이 없습니다. 요점정리 및 예상문제를 생성하면 자동으로 기록됩니다.")
+            return
+
+        by_id = {item["run_id"]: item for item in history_items}
+        run_ids = list(by_id.keys())
+        if st.session_state.get("history_selected_run_id") not in by_id:
+            st.session_state["history_selected_run_id"] = run_ids[0]
+
+        selected_run_id = st.selectbox(
+            "저장된 생성 기록 선택",
+            options=run_ids,
+            format_func=lambda rid: _format_history_label(by_id[rid]),
+            key="history_selected_run_id",
+        )
+
+        col_load, col_del, col_clear = st.columns([3, 1, 1])
+        with col_load:
+            if st.button(
+                "선택한 기록 불러오기",
+                key="btn_load_history",
+                use_container_width=True,
+            ):
+                try:
+                    loaded_state = cm.load_history_result(selected_run_id)
+                    mcqs = (loaded_state.get("draft") or {}).get("mcqs") or []
+                    for q_idx in range(1, len(mcqs) + 1):
+                        st.session_state.pop(f"mcq_{selected_run_id}_{q_idx}", None)
+                    st.session_state["last_result"] = loaded_state
+                    st.session_state["user_answers"] = {}
+                    st.session_state["graded"] = False
+                    meta = by_id[selected_run_id]
+                    st.session_state["loaded_from_history_notice"] = (
+                        f"저장된 기록을 불러왔습니다: **{meta['lecture_title']}** "
+                        f"(`{meta['display_time']}` · {meta['num_questions']}문항)"
+                    )
+                except Exception as exc:
+                    st.error(f"기록 불러오기 실패: {redact_sensitive_text(str(exc))}")
+
+        with col_del:
+            if st.button(
+                "선택 기록 삭제",
+                key="btn_delete_history",
+                use_container_width=True,
+            ):
+                cm.delete_history(selected_run_id)
+                cur_res = st.session_state.get("last_result")
+                if isinstance(cur_res, dict) and cur_res.get("run_id") == selected_run_id:
+                    st.session_state["last_result"] = None
+                    st.session_state.pop("loaded_from_history_notice", None)
+                st.session_state.pop("history_selected_run_id", None)
+                st.rerun()
+
+        with col_clear:
+            if st.button(
+                "전체 초기화",
+                key="btn_clear_all_history",
+                use_container_width=True,
+            ):
+                cm.clear_all_history()
+                st.session_state["last_result"] = None
+                st.session_state.pop("loaded_from_history_notice", None)
+                st.session_state.pop("history_selected_run_id", None)
+                st.rerun()
+
+
 def main() -> None:
     """Streamlit 앱 메인 엔트리포인트."""
     st.set_page_config(
@@ -834,6 +930,7 @@ def main() -> None:
                 st.session_state["last_result"] = result
                 st.session_state["user_answers"] = {}
                 st.session_state["graded"] = False
+                st.session_state.pop("loaded_from_history_notice", None)
             except Exception as exc:
                 safe_err = redact_sensitive_text(str(exc), [effective_api_key])
                 if local_mode:
@@ -844,9 +941,20 @@ def main() -> None:
                 else:
                     st.error(f"워크플로우 실행 중 오류가 발생했습니다: {safe_err}")
 
+    # 이전 생성 기록(히스토리) 조회·불러오기
+    _render_history_loader()
+
     # 결과 4개 탭 출력
     result = st.session_state.get("last_result")
     if result and result.get("draft"):
+        history_notice = st.session_state.get("loaded_from_history_notice")
+        if history_notice:
+            st.success(history_notice)
+        else:
+            cur_title = result.get("lecture_title", "전공 강의 요약")
+            cur_sources = ", ".join(result.get("source_names") or [])
+            src_info = f" · 원본: `{cur_sources}`" if cur_sources else ""
+            st.caption(f"현재 표시 중인 결과: **{cur_title}**{src_info}")
         for warn in result.get("preprocess_warnings", []):
             st.warning(f"문서 전처리 안내: {warn}")
         draft = StudyGuideDraft.model_validate(result["draft"])

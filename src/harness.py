@@ -14,7 +14,7 @@ from src.config import (
     ensure_workspace_dirs,
     estimate_cost_usd,
 )
-from src.schemas import StepLogEntry
+from src.schemas import StepLogEntry, StudyGuideDraft
 
 _SAFE_FILENAME_RE = re.compile(r"[^0-9A-Za-z가-힣._\- ]+")
 _FILE_EXT_RE = re.compile(r"^\.[A-Za-z][0-9A-Za-z]{0,9}$")
@@ -328,6 +328,155 @@ class CheckpointManager:
                 continue
         items.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
         return items
+
+    @staticmethod
+    def _format_display_time(run_id: str, updated_at: str) -> str:
+        """run_id(로컬 시각) 또는 updated_at(UTC ISO)에서 읽기 쉬운 로컬 시각 문자열을 만든다."""
+        match = re.match(r"^run_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_", run_id or "")
+        if match:
+            y, mo, d, h, mi, _ = match.groups()
+            return f"{y}-{mo}-{d} {h}:{mi}"
+        if updated_at:
+            try:
+                dt = datetime.fromisoformat(updated_at)
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone()
+                return dt.strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                return updated_at[:16].replace("T", " ")
+        return "-"
+
+    def list_history(
+        self,
+        *,
+        include_test_runs: bool = False,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """유효한 초안(draft)이 포함된 생성 완료 기록 목록을 최신순으로 반환한다."""
+        entries: list[dict[str, Any]] = []
+        if not self.checkpoints_dir.exists():
+            return entries
+
+        for path in self.checkpoints_dir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+
+            run_id = str(data.get("run_id") or path.stem)
+            if not include_test_runs and (
+                run_id.startswith("test_") or run_id.endswith("_test")
+            ):
+                continue
+
+            state = data.get("state")
+            if not isinstance(state, dict):
+                continue
+            draft = state.get("draft")
+            if not isinstance(draft, dict) or not draft.get("mcqs"):
+                continue
+
+            mcqs = draft.get("mcqs") or []
+            first_choices = (
+                mcqs[0].get("choices", [])
+                if mcqs and isinstance(mcqs[0], dict)
+                else []
+            )
+            step_logs = state.get("step_logs") or []
+            used_model = ""
+            for log in reversed(step_logs):
+                if isinstance(log, dict):
+                    cand_model = str(log.get("model") or "").strip()
+                    if cand_model and cand_model != "programmatic-check":
+                        used_model = cand_model
+                        break
+
+            updated_at = str(data.get("updated_at") or "")
+            entries.append(
+                {
+                    "run_id": run_id,
+                    "lecture_title": str(
+                        data.get("lecture_title")
+                        or state.get("lecture_title")
+                        or "제목 없음"
+                    ),
+                    "status": str(data.get("status") or "unknown"),
+                    "updated_at": updated_at,
+                    "display_time": self._format_display_time(run_id, updated_at),
+                    "source_names": list(state.get("source_names") or []),
+                    "num_questions": len(mcqs),
+                    "num_choices": len(first_choices) if first_choices else 4,
+                    "model": used_model,
+                    "best_score": float(state.get("best_score", 0.0)),
+                    "stop_reason": str(
+                        data.get("stop_reason") or state.get("stop_reason") or ""
+                    ),
+                }
+            )
+
+        entries.sort(
+            key=lambda x: (x.get("updated_at", ""), x.get("run_id", "")),
+            reverse=True,
+        )
+        return entries[: max(1, limit)]
+
+    def load_history_result(self, run_id: str) -> dict[str, Any]:
+        """저장된 생성 기록(run_id)을 UI 결과 표시용 딕셔너리로 안전하게 복원한다."""
+        state = dict(self.load(run_id))
+        raw_draft = state.get("draft")
+        if not isinstance(raw_draft, dict) or not raw_draft:
+            raise ValueError(f"불러올 수 있는 요점정리·예상문제 데이터가 없습니다 ({run_id}).")
+
+        validated_draft = StudyGuideDraft.model_validate(raw_draft)
+
+        # output_txt가 비어 있는 경우 디스크 파일 또는 렌더러로 자동 복원
+        if not state.get("output_txt"):
+            output_path_str = str(state.get("output_path") or "").strip()
+            loaded_txt = ""
+            if output_path_str:
+                try:
+                    out_candidate = Path(output_path_str).resolve()
+                    out_candidate.relative_to(app_config.OUTPUTS_DIR.resolve())
+                    if out_candidate.is_file():
+                        loaded_txt = out_candidate.read_text(encoding="utf-8")
+                except Exception:
+                    loaded_txt = ""
+            if not loaded_txt:
+                from src.exporter import render_study_guide_txt
+
+                loaded_txt = render_study_guide_txt(
+                    lecture_title=str(state.get("lecture_title") or "전공 강의 요약"),
+                    source_files=state.get("source_names") or [],
+                    draft=validated_draft,
+                    run_id=str(state.get("run_id") or run_id),
+                    context_strategy=str(state.get("context_strategy") or "long_context"),
+                )
+            state["output_txt"] = loaded_txt
+
+        return state
+
+    def delete_history(self, run_id: str) -> bool:
+        """지정한 run_id의 체크포인트 기록 파일을 안전하게 삭제한다."""
+        target = self._checkpoint_path(run_id)
+        if not target.exists():
+            return False
+        target.unlink()
+        return True
+
+    def clear_all_history(self) -> int:
+        """저장된 모든 체크포인트 기록(.json)을 초기화하고 삭제된 파일 수를 반환한다."""
+        if not self.checkpoints_dir.exists():
+            return 0
+        removed = 0
+        for path in self.checkpoints_dir.glob("*.json"):
+            try:
+                resolved = path.resolve()
+                resolved.relative_to(self.checkpoints_dir)
+                resolved.unlink()
+                removed += 1
+            except Exception:
+                continue
+        return removed
 
 
 class RunObservabilityLogger:
