@@ -136,11 +136,15 @@ def ensure_ollama_running(
             message="Ollama가 설치되어 있지 않아 자동 실행을 건너뜁니다 (API/Mock 모드는 정상 사용 가능).",
         )
 
+    spawn_env = os.environ.copy()
+    spawn_env.setdefault("OLLAMA_CONTEXT_LENGTH", "16384")
+
     popen_kwargs: dict[str, object] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
+        "env": spawn_env,
     }
     if os.name == "nt":
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(

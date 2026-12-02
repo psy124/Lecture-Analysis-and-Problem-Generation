@@ -9,6 +9,7 @@ import re
 import socket
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, TypeVar
 from urllib.parse import urlparse
 
@@ -111,6 +112,18 @@ _BLOCKED_METADATA_HOSTS = {
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.IGNORECASE)
+
+# 8GB VRAM GPU 환경에서 Ollama 기본 컨텍스트(4096)로 인한 앞부분 맥락 잘림 방지를 위한 고정 컨텍스트 크기
+LOCAL_OLLAMA_NUM_CTX: int = 16384
+_OLLAMA_DEFAULT_PORT: int = 11434
+
+
+class _OllamaStatusError(RuntimeError):
+    """Ollama 네이티브 API(/api/chat) HTTP 상태 코드 보존용 예외."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass
@@ -271,6 +284,23 @@ def is_loopback_base_url(base_url: str) -> bool:
     if ip_obj is None or is_obfuscated:
         return False
     return _unwrap_ip_address(ip_obj).is_loopback
+
+
+def _build_ollama_native_chat_url(base_url: str) -> str | None:
+    """로컬 기본 Ollama 엔드포인트(loopback:11434[/v1])인 경우 네이티브 /api/chat URL을 반환한다."""
+    if not is_loopback_base_url(base_url):
+        return None
+    try:
+        parsed = urlparse(base_url.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+    if port != _OLLAMA_DEFAULT_PORT:
+        return None
+    norm_path = parsed.path.rstrip("/")
+    if norm_path not in ("", "/v1"):
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc}/api/chat"
 
 
 def _validate_ip_for_ssrf(
@@ -642,6 +672,7 @@ class MultiProviderStructuredClient:
         mock_mode: bool = False,
         provider: ProviderName = "gemini",
         base_url: str = "",
+        local_num_ctx: int = LOCAL_OLLAMA_NUM_CTX,
     ) -> None:
         self.mock_mode = mock_mode
         self.provider: ProviderName = provider
@@ -649,7 +680,11 @@ class MultiProviderStructuredClient:
         # API 키는 인스턴스 메모리에만 유지하며 절대 로그/파일로 내보내지 않는다.
         self._api_key = (api_key or "").strip()
         self._client: Any = None
-        self._is_local_compat: bool = False
+        self._http_client: Any = None
+        self._is_local_compat: bool = (
+            self.provider == "openai_compatible" and is_loopback_base_url(self.base_url)
+        )
+        self._local_num_ctx: int = max(2048, int(local_num_ctx))
         self._timeout_sec: float = 60.0
 
         if self.mock_mode:
@@ -986,6 +1021,9 @@ class MultiProviderStructuredClient:
                 ),
             },
         ]
+        is_local_call = self._is_local_compat or (
+            self.provider == "openai_compatible" and is_loopback_base_url(self.base_url)
+        )
         create_kwargs: dict[str, Any] = {
             "model": model,
             "messages": list(json_messages),
@@ -993,6 +1031,11 @@ class MultiProviderStructuredClient:
         }
         if not is_reasoning_model:
             create_kwargs["temperature"] = temperature
+        if is_local_call:
+            create_kwargs["extra_body"] = {
+                "options": {"num_ctx": self._local_num_ctx},
+                "num_ctx": self._local_num_ctx,
+            }
 
         max_repair_attempts = 2
         total_in_tok = 0
@@ -1000,15 +1043,7 @@ class MultiProviderStructuredClient:
         last_validation_exc: Exception | None = None
 
         for repair_attempt in range(max_repair_attempts + 1):
-            try:
-                completion = self._client.chat.completions.create(**create_kwargs)
-            except Exception as exc:
-                # 일부 호환 엔드포인트가 response_format=json_object 미지원 시 제거 후 1회 재시도
-                if "response_format" in str(exc).lower():
-                    create_kwargs.pop("response_format", None)
-                    completion = self._client.chat.completions.create(**create_kwargs)
-                else:
-                    raise
+            completion = self._invoke_compatible_chat_completion(create_kwargs)
 
             choices = getattr(completion, "choices", None) or []
             if not choices:
@@ -1079,6 +1114,133 @@ class MultiProviderStructuredClient:
 
         assert last_validation_exc is not None
         raise last_validation_exc
+
+    def _invoke_compatible_chat_completion(self, create_kwargs: dict[str, Any]) -> Any:
+        """OpenAI 호환 엔드포인트 호출 (로컬 기본 Ollama는 options.num_ctx 보장을 위해 /api/chat 우선 호출)."""
+        ollama_chat_url = (
+            _build_ollama_native_chat_url(self.base_url)
+            if self.provider == "openai_compatible"
+            else None
+        )
+        if (
+            ollama_chat_url
+            and self._http_client is not None
+            and type(self._client).__module__.startswith("openai")
+        ):
+            native_completion = self._call_ollama_native_chat(ollama_chat_url, create_kwargs)
+            if native_completion is not None:
+                return native_completion
+
+        while True:
+            try:
+                return self._client.chat.completions.create(**create_kwargs)
+            except Exception as exc:
+                err_lower = str(exc).lower()
+                # 일부 비-Ollama 로컬 서버(LM Studio/vLLM 등)가 extra_body(num_ctx/options) 미지원 시 제거 후 재시도
+                if "extra_body" in create_kwargs and any(
+                    kw in err_lower
+                    for kw in (
+                        "num_ctx",
+                        "options",
+                        "extra_forbidden",
+                        "extra inputs",
+                        "unknown field",
+                        "unrecognized",
+                        "additional properties",
+                    )
+                ):
+                    create_kwargs.pop("extra_body", None)
+                    continue
+                # 일부 호환 엔드포인트가 response_format=json_object 미지원 시 제거 후 재시도
+                if "response_format" in create_kwargs and "response_format" in err_lower:
+                    create_kwargs.pop("response_format", None)
+                    continue
+                raise
+
+    def _call_ollama_native_chat(
+        self, ollama_chat_url: str, create_kwargs: dict[str, Any]
+    ) -> Any | None:
+        """Ollama 네이티브 /api/chat 엔드포인트로 options.num_ctx=16384를 명시 전달해 호출한다.
+
+        Ollama의 OpenAI 호환 레이어(/v1/chat/completions)는 버전에 따라 num_ctx/options를 무시하고
+        8GB VRAM 환경 기본값(4096)으로 잘라낼 수 있으므로 네이티브 /api/chat을 우선 사용한다.
+        """
+        options: dict[str, Any] = {"num_ctx": self._local_num_ctx}
+        if "temperature" in create_kwargs:
+            options["temperature"] = create_kwargs["temperature"]
+
+        payload: dict[str, Any] = {
+            "model": create_kwargs["model"],
+            "messages": create_kwargs["messages"],
+            "stream": False,
+            "options": options,
+        }
+        if create_kwargs.get("response_format") == {"type": "json_object"}:
+            payload["format"] = "json"
+
+        headers: dict[str, str] = {}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+
+        def _extract_err(resp_obj: Any) -> str:
+            try:
+                body = resp_obj.json()
+                if isinstance(body, dict) and body.get("error"):
+                    return str(body["error"])
+            except Exception:
+                pass
+            return (getattr(resp_obj, "text", "") or "").strip()[:400]
+
+        resp = self._http_client.post(ollama_chat_url, json=payload, headers=headers)
+        if resp.status_code == 404:
+            err_msg = _extract_err(resp)
+            if "model" not in err_msg.lower():
+                # 11434 포트에서 실행 중인 비-Ollama 호환 서버인 경우 /v1/chat/completions로 폴백
+                return None
+            raise _OllamaStatusError(
+                404, f"Ollama 모델을 찾을 수 없습니다 (HTTP 404): {err_msg}"
+            )
+
+        if resp.status_code == 400 and "format" in payload:
+            err_msg = _extract_err(resp)
+            if "format" in err_msg.lower():
+                payload.pop("format", None)
+                create_kwargs.pop("response_format", None)
+                resp = self._http_client.post(ollama_chat_url, json=payload, headers=headers)
+
+        if resp.status_code >= 400:
+            err_msg = _extract_err(resp)
+            raise _OllamaStatusError(
+                resp.status_code,
+                f"Ollama API 호출 오류 (HTTP {resp.status_code}): {err_msg}",
+            )
+
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("Ollama /api/chat 응답이 유효한 JSON 객체가 아닙니다.")
+        if data.get("error"):
+            raise _OllamaStatusError(500, f"Ollama 응답 오류: {data['error']}")
+
+        msg = data.get("message")
+        if not isinstance(msg, dict):
+            msg = {}
+        content = msg.get("content") or ""
+        finish_reason = data.get("done_reason") or ("stop" if data.get("done") else None)
+        prompt_tokens = int(data.get("prompt_eval_count") or 0)
+        completion_tokens = int(data.get("eval_count") or 0)
+
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason=finish_reason,
+                    message=SimpleNamespace(content=content, refusal=None),
+                )
+            ],
+            usage=SimpleNamespace(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            ),
+        )
 
     def _call_anthropic(
         self,
