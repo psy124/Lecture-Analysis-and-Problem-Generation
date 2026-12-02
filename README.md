@@ -44,6 +44,7 @@ chmod +x run.sh
 
 ## 고급 옵션 (선택 사항)
 
+- **로컬 모델 자동 다운로드**: Ollama는 설치되어 있지만 모델이 하나도 없으면, `run.bat`/`run.sh` 실행 시 또는 앱에서 생성을 시작할 때 기본 모델(`qwen2.5:7b`, 약 4.7GB)을 자동으로 받습니다(`ollama pull`). 끄려면 `.env`에 `OLLAMA_AUTO_PULL=false`를 설정하세요.
 - **로컬 Dense 임베딩 모델(`KURE-v1` / `bge-m3`) 추가 설치**:
   ```powershell
   .venv\Scripts\pip.exe install -r requirements-full.txt

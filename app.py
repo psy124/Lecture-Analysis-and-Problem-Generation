@@ -36,6 +36,9 @@ from src.llm_client import (
     validate_compatible_base_url,
 )
 from src.local_server import (
+    OllamaPullProgress,
+    OllamaPullResult,
+    ensure_ollama_model_available,
     ensure_ollama_running,
     is_ollama_default_url,
     resolve_optimal_local_settings,
@@ -98,6 +101,55 @@ def _ensure_ollama_for_url(base_url: str) -> None:
         ensure_ollama_running(wait_timeout_sec=8.0)
 
 
+def _pull_ollama_model_with_ui(model: str) -> OllamaPullResult:
+    """로컬 Ollama에 모델이 없으면 진행률 바와 함께 자동 다운로드(ollama pull)한다."""
+    status_box = st.empty()
+    progress_bar = st.progress(0.0, text=f"로컬 모델 `{model}` 설치 여부 확인 중...")
+    seen = {"started": False}
+
+    def _on_progress(progress: OllamaPullProgress) -> None:
+        if not seen["started"]:
+            seen["started"] = True
+            status_box.info(
+                f"로컬 모델 `{model}`이(가) 설치되어 있지 않아 자동으로 다운로드합니다. "
+                "(최초 1회, 모델 크기에 따라 수 분 소요)"
+            )
+        frac = progress.fraction
+        if frac is not None:
+            done_mb = progress.completed / (1024 * 1024)
+            total_mb = progress.total / (1024 * 1024)
+            progress_bar.progress(
+                frac,
+                text=f"`{model}` 다운로드 중... {frac * 100:.0f}% ({done_mb:,.0f} / {total_mb:,.0f} MB)",
+            )
+        elif progress.status:
+            final = progress.status.lower() == "success"
+            progress_bar.progress(1.0 if final else 0.0, text=f"`{model}`: {progress.status}")
+
+    result = ensure_ollama_model_available(model, progress_cb=_on_progress)
+    progress_bar.empty()
+    if result.status == "pulled":
+        status_box.success(result.message)
+    else:
+        status_box.empty()
+    return result
+
+
+def _ensure_local_models_installed(config: PipelineConfig) -> None:
+    """로컬 기본 Ollama 사용 시 워크플로우 실행 전 필요한 모델을 자동 설치하고, 실패 시 명확한 오류를 발생시킨다."""
+    if os.getenv("PYTEST_CURRENT_TEST") or not is_ollama_default_url(config.base_url):
+        return
+    required = list(dict.fromkeys([config.light_model, config.standard_model, config.verifier_model]))
+    for model in required:
+        if not model:
+            continue
+        res = _pull_ollama_model_with_ui(model)
+        if res.is_ready or res.status in ("server_unavailable", "skipped_policy"):
+            # 서버 미응답은 이후 실제 호출 단계에서 연결 오류로 안내됨
+            continue
+        raise RuntimeError(res.message)
+
+
 def _init_session_state() -> None:
     """Streamlit 세션 상태를 초기화한다 (API 키는 세션 메모리에만 유지)."""
     ensure_workspace_dirs()
@@ -155,6 +207,21 @@ def _render_sidebar() -> tuple[PipelineConfig, str, bool]:
                 f"API 키 없이 최적의 로컬 AI 환경({optimal_local.runtime_label} · `{optimal_local.model}`)으로 "
                 "자동 실행됩니다."
             )
+            if optimal_local.needs_model_download:
+                st.warning(
+                    f"설치된 로컬 모델이 없습니다. 생성 시작 시 기본 모델 `{optimal_local.model}`(약 4.7GB)을 "
+                    "자동으로 다운로드합니다."
+                )
+                if st.button(
+                    f"지금 기본 모델 다운로드 ({optimal_local.model})",
+                    key="pull_default_local_model",
+                    use_container_width=True,
+                ):
+                    pull_res = _pull_ollama_model_with_ui(optimal_local.model)
+                    if pull_res.is_ready:
+                        st.rerun()
+                    else:
+                        st.error(pull_res.message)
 
             if is_external_deployment() and is_loopback_base_url(base_url):
                 st.warning(
@@ -919,6 +986,7 @@ def main() -> None:
 
                 if local_mode or (not config.mock_mode and config.provider == "openai_compatible"):
                     _ensure_ollama_for_url(config.base_url)
+                    _ensure_local_models_installed(config)
 
                 result = _execute_workflow_with_live_ui(
                     config=config,

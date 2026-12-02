@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 from urllib.parse import urlparse
 
 from src.config import LOCAL_RECOMMENDED_MODELS, allow_local_base_url, is_external_deployment
@@ -21,9 +22,21 @@ OLLAMA_DEFAULT_HOST = "127.0.0.1"
 OLLAMA_DEFAULT_PORT = 11434
 OLLAMA_DEFAULT_BASE_URL = f"http://localhost:{OLLAMA_DEFAULT_PORT}/v1"
 OLLAMA_HEALTH_URL = f"http://{OLLAMA_DEFAULT_HOST}:{OLLAMA_DEFAULT_PORT}/api/tags"
+OLLAMA_PULL_URL = f"http://{OLLAMA_DEFAULT_HOST}:{OLLAMA_DEFAULT_PORT}/api/pull"
 LM_STUDIO_DEFAULT_BASE_URL = "http://localhost:1234/v1"
 LM_STUDIO_MODELS_URL = "http://127.0.0.1:1234/v1/models"
 _EMBED_SKIP_KEYWORDS = ("embed", "rerank", "whisper", "tts", "clip")
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:]{0,199}$")
+
+OllamaPullStatus = Literal[
+    "already_installed",
+    "pulled",
+    "disabled",
+    "skipped_policy",
+    "server_unavailable",
+    "invalid_model",
+    "failed",
+]
 
 OllamaStartStatus = Literal[
     "already_running",
@@ -188,6 +201,12 @@ class OptimalLocalConfig:
     base_url: str
     model: str
     detected_models: tuple[str, ...] = field(default_factory=tuple)
+    server_reachable: bool = False
+
+    @property
+    def needs_model_download(self) -> bool:
+        """Ollama 서버는 응답하지만 설치된 채팅 모델이 하나도 없는 상태인지 여부."""
+        return self.runtime_label == "Ollama" and self.server_reachable and not self.detected_models
 
 
 def _fetch_json_no_proxy(url: str, timeout_sec: float = 1.5) -> dict | None:
@@ -250,6 +269,7 @@ def resolve_optimal_local_settings(*, probe_live: bool = True) -> OptimalLocalCo
 
     # 1순위: Ollama (기본 localhost:11434)
     ollama_data = _fetch_json_no_proxy(OLLAMA_HEALTH_URL, timeout_sec=1.5)
+    ollama_reachable = ollama_data is not None
     if ollama_data is not None:
         raw_models = [
             str(item.get("name", "")).strip()
@@ -263,6 +283,7 @@ def resolve_optimal_local_settings(*, probe_live: bool = True) -> OptimalLocalCo
                 base_url=OLLAMA_DEFAULT_BASE_URL,
                 model=pick_optimal_local_model(chat_models),
                 detected_models=tuple(chat_models),
+                server_reachable=True,
             )
 
     # 2순위: LM Studio (localhost:1234)
@@ -280,9 +301,266 @@ def resolve_optimal_local_settings(*, probe_live: bool = True) -> OptimalLocalCo
                 base_url=LM_STUDIO_DEFAULT_BASE_URL,
                 model=pick_optimal_local_model(chat_models),
                 detected_models=tuple(chat_models),
+                server_reachable=True,
             )
 
+    if ollama_reachable:
+        # Ollama는 실행 중이지만 설치된 채팅 모델이 없음 -> 기본 모델 자동 다운로드 대상
+        return OptimalLocalConfig(
+            runtime_label="Ollama",
+            base_url=OLLAMA_DEFAULT_BASE_URL,
+            model=default_model,
+            server_reachable=True,
+        )
     return default_cfg
+
+
+# ----------------------------------------------------------------------
+# 로컬 모델 미설치 시 자동 다운로드 (ollama pull)
+# ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class OllamaPullProgress:
+    """Ollama /api/pull 스트리밍 진행 상황."""
+
+    status: str
+    completed: int = 0
+    total: int = 0
+
+    @property
+    def fraction(self) -> float | None:
+        if self.total > 0:
+            return max(0.0, min(1.0, self.completed / self.total))
+        return None
+
+
+@dataclass(frozen=True)
+class OllamaPullResult:
+    """로컬 모델 자동 설치 결과."""
+
+    status: OllamaPullStatus
+    message: str
+    model: str = ""
+
+    @property
+    def is_ready(self) -> bool:
+        return self.status in ("already_installed", "pulled")
+
+
+def is_auto_pull_enabled() -> bool:
+    """OLLAMA_AUTO_PULL 환경변수(기본 true)로 기본 모델 자동 다운로드 허용 여부를 반환한다."""
+    return os.getenv("OLLAMA_AUTO_PULL", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def list_installed_ollama_models(
+    health_url: str = OLLAMA_HEALTH_URL, timeout_sec: float = 2.0
+) -> list[str] | None:
+    """로컬 Ollama에 설치된 모델명 목록을 반환한다 (서버 미응답 시 None)."""
+    data = _fetch_json_no_proxy(health_url, timeout_sec=timeout_sec)
+    if data is None:
+        return None
+    names: list[str] = []
+    for item in data.get("models", []):
+        if isinstance(item, dict):
+            name = str(item.get("name") or item.get("model") or "").strip()
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def _normalize_model_tag(name: str) -> str:
+    clean = (name or "").strip().lower()
+    return clean if ":" in clean.rsplit("/", 1)[-1] else f"{clean}:latest"
+
+
+def is_ollama_model_installed(model: str, installed_models: list[str]) -> bool:
+    """태그 생략(:latest) 표기 차이를 고려해 모델 설치 여부를 판별한다."""
+    target = _normalize_model_tag(model)
+    return any(_normalize_model_tag(name) == target for name in installed_models)
+
+
+def pull_ollama_model(
+    model: str,
+    *,
+    progress_cb: Callable[[OllamaPullProgress], None] | None = None,
+    pull_url: str = OLLAMA_PULL_URL,
+    read_timeout_sec: float = 120.0,
+) -> OllamaPullResult:
+    """Ollama /api/pull 스트리밍 API로 모델을 다운로드하고 진행 상황을 콜백으로 전달한다."""
+    clean_model = (model or "").strip()
+    if not _MODEL_NAME_RE.fullmatch(clean_model):
+        return OllamaPullResult(
+            status="invalid_model",
+            message=f"유효하지 않은 모델 이름입니다: {clean_model!r}",
+            model=clean_model,
+        )
+
+    payload = json.dumps({"model": clean_model, "stream": True}).encode("utf-8")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        pull_url,
+        data=payload,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    last_status = ""
+    try:
+        with opener.open(req, timeout=read_timeout_sec) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("error"):
+                    return OllamaPullResult(
+                        status="failed",
+                        message=f"모델 '{clean_model}' 다운로드 실패: {event['error']}",
+                        model=clean_model,
+                    )
+                last_status = str(event.get("status", "")).strip()
+                if progress_cb is not None:
+                    progress_cb(
+                        OllamaPullProgress(
+                            status=last_status,
+                            completed=int(event.get("completed") or 0),
+                            total=int(event.get("total") or 0),
+                        )
+                    )
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        return OllamaPullResult(
+            status="failed",
+            message=f"모델 '{clean_model}' 다운로드 실패 (HTTP {exc.code}): {detail}".rstrip(": "),
+            model=clean_model,
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return OllamaPullResult(
+            status="failed",
+            message=f"모델 '{clean_model}' 다운로드 중 연결 오류가 발생했습니다: {exc}",
+            model=clean_model,
+        )
+
+    if last_status.lower() != "success":
+        return OllamaPullResult(
+            status="failed",
+            message=f"모델 '{clean_model}' 다운로드가 완료되지 않았습니다 (마지막 상태: {last_status or '없음'}).",
+            model=clean_model,
+        )
+    return OllamaPullResult(
+        status="pulled",
+        message=f"로컬 모델 '{clean_model}' 다운로드를 완료했습니다.",
+        model=clean_model,
+    )
+
+
+def ensure_ollama_model_available(
+    model: str | None = None,
+    *,
+    progress_cb: Callable[[OllamaPullProgress], None] | None = None,
+    health_url: str = OLLAMA_HEALTH_URL,
+    pull_url: str = OLLAMA_PULL_URL,
+) -> OllamaPullResult:
+    """지정 모델(기본: 추천 기본 모델)이 로컬 Ollama에 없으면 자동으로 다운로드한다."""
+    target = (model or LOCAL_RECOMMENDED_MODELS[0]).strip()
+    if is_external_deployment() or not allow_local_base_url():
+        return OllamaPullResult(
+            status="skipped_policy",
+            message="외부 배포 정책에 따라 로컬 모델 자동 다운로드를 건너뜁니다.",
+            model=target,
+        )
+
+    installed = list_installed_ollama_models(health_url=health_url)
+    if installed is None:
+        return OllamaPullResult(
+            status="server_unavailable",
+            message="Ollama 서버에 연결할 수 없어 모델 설치 여부를 확인하지 못했습니다.",
+            model=target,
+        )
+    if is_ollama_model_installed(target, installed):
+        return OllamaPullResult(
+            status="already_installed",
+            message=f"로컬 모델 '{target}'이(가) 이미 설치되어 있습니다.",
+            model=target,
+        )
+    if not is_auto_pull_enabled():
+        return OllamaPullResult(
+            status="disabled",
+            message=(
+                f"로컬 모델 '{target}'이(가) 설치되어 있지 않습니다. "
+                f"터미널에서 `ollama pull {target}`을 실행하거나 OLLAMA_AUTO_PULL=true로 설정해 주세요."
+            ),
+            model=target,
+        )
+    return pull_ollama_model(target, progress_cb=progress_cb, pull_url=pull_url)
+
+
+def ensure_default_model_if_none_installed(
+    *,
+    progress_cb: Callable[[OllamaPullProgress], None] | None = None,
+    health_url: str = OLLAMA_HEALTH_URL,
+    pull_url: str = OLLAMA_PULL_URL,
+) -> OllamaPullResult:
+    """설치된 로컬 채팅 모델이 하나도 없을 때만 추천 기본 모델을 자동 다운로드한다."""
+    default_model = LOCAL_RECOMMENDED_MODELS[0]
+    if is_external_deployment() or not allow_local_base_url():
+        return OllamaPullResult(
+            status="skipped_policy",
+            message="외부 배포 정책에 따라 로컬 모델 자동 다운로드를 건너뜁니다.",
+            model=default_model,
+        )
+    installed = list_installed_ollama_models(health_url=health_url)
+    if installed is None:
+        return OllamaPullResult(
+            status="server_unavailable",
+            message="Ollama 서버에 연결할 수 없어 모델 설치 여부를 확인하지 못했습니다.",
+            model=default_model,
+        )
+    chat_models = _filter_chat_models(installed)
+    if chat_models:
+        chosen = pick_optimal_local_model(chat_models)
+        return OllamaPullResult(
+            status="already_installed",
+            message=f"설치된 로컬 모델을 사용합니다: {chosen}",
+            model=chosen,
+        )
+    return ensure_ollama_model_available(
+        default_model, progress_cb=progress_cb, health_url=health_url, pull_url=pull_url
+    )
+
+
+def _console_pull_progress() -> Callable[[OllamaPullProgress], None]:
+    """런처 콘솔용 한 줄 진행률 출력 콜백."""
+    state = {"last_pct": -1, "last_status": ""}
+
+    def _cb(progress: OllamaPullProgress) -> None:
+        frac = progress.fraction
+        if frac is not None:
+            pct = int(frac * 100)
+            if pct != state["last_pct"]:
+                state["last_pct"] = pct
+                done_mb = progress.completed / (1024 * 1024)
+                total_mb = progress.total / (1024 * 1024)
+                print(
+                    f"\r[Ollama] Downloading model... {pct:3d}% ({done_mb:,.0f}/{total_mb:,.0f} MB)",
+                    end="",
+                    flush=True,
+                )
+        elif progress.status and progress.status != state["last_status"]:
+            state["last_status"] = progress.status
+            if state["last_pct"] >= 0:
+                print("", flush=True)
+                state["last_pct"] = -1
+            print(f"[Ollama] {progress.status}", flush=True)
+
+    return _cb
 
 
 def main() -> int:
@@ -297,6 +575,31 @@ def main() -> int:
         "failed": f"[Ollama] Auto-start failed: {result.message}",
     }.get(result.status, f"[Ollama] {result.message}")
     print(status_prefix, flush=True)
+
+    # 새 PC 최초 실행: Ollama만 있고 설치된 모델이 없으면 추천 기본 모델을 자동 다운로드
+    if result.is_ready and is_auto_pull_enabled():
+        try:
+            installed = list_installed_ollama_models()
+            if installed is not None and not _filter_chat_models(installed):
+                default_model = LOCAL_RECOMMENDED_MODELS[0]
+                print(
+                    f"[Ollama] No local model installed. Downloading default model '{default_model}' "
+                    "(first run only, ~4.7GB)...",
+                    flush=True,
+                )
+                pull_res = ensure_default_model_if_none_installed(progress_cb=_console_pull_progress())
+                print("", flush=True)
+                if pull_res.is_ready:
+                    print(f"[Ollama] Model ready: {pull_res.model}", flush=True)
+                else:
+                    print(
+                        f"[Ollama] Model download skipped/failed ({pull_res.status}). "
+                        f"You can run 'ollama pull {default_model}' manually or retry from the app.",
+                        flush=True,
+                    )
+        except Exception as exc:  # 모델 다운로드 실패가 앱 실행을 막지 않도록 보호
+            print(f"[Ollama] Model auto-download error: {exc}", flush=True)
+
     # Ollama 자동 실행 실패가 Streamlit 앱 실행 자체를 막지 않도록 항상 0 반환
     return 0
 
