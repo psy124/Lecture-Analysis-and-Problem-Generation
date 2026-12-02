@@ -285,6 +285,7 @@ class CheckpointManager:
             "updated_at": utc_now_iso(),
             "lecture_title": safe_state.get("lecture_title", ""),
             "last_completed_node": safe_state.get("last_completed_node", ""),
+            "budget_interrupted_node": safe_state.get("budget_interrupted_node", ""),
             "round_num": safe_state.get("round_num", 0),
             "stop_reason": safe_state.get("stop_reason", ""),
             "state": safe_state,
@@ -319,6 +320,10 @@ class CheckpointManager:
                         "lecture_title": data.get("lecture_title", "제목 없음"),
                         "status": data.get("status", "unknown"),
                         "last_completed_node": data.get("last_completed_node", ""),
+                        "budget_interrupted_node": data.get(
+                            "budget_interrupted_node",
+                            (data.get("state") or {}).get("budget_interrupted_node", ""),
+                        ),
                         "round_num": data.get("round_num", 0),
                         "stop_reason": data.get("stop_reason", ""),
                         "updated_at": data.get("updated_at", ""),

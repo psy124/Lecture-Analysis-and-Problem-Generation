@@ -102,6 +102,8 @@ class WorkflowState(TypedDict, total=False):
     checkpoint_path: str
 
     last_completed_node: str
+    budget_interrupted_node: str
+    resume_draft: dict[str, Any]
     stop_reason: str
     error_message: str
 
@@ -442,6 +444,7 @@ class StudyGuideWorkflowRunner:
             passed: bool | None = None,
             detail: str = "",
             status: str = "in_progress",
+            update_last_completed: bool = True,
         ) -> dict[str, Any]:
             entry = StepLogEntry(
                 timestamp=utc_now_iso(),
@@ -464,7 +467,8 @@ class StudyGuideWorkflowRunner:
 
             merged = dict(state)
             merged["step_logs"] = logs
-            merged["last_completed_node"] = node_name
+            if update_last_completed:
+                merged["last_completed_node"] = node_name
             merged["log_path"] = str(obs_logger.log_path)
             cp_path = checkpoints.save(state["run_id"], merged, status=status)
             merged["checkpoint_path"] = str(cp_path)
@@ -556,18 +560,38 @@ class StudyGuideWorkflowRunner:
             tracker = _budget_from_state(state)
             exceeded, reason = tracker.check_exceeded()
             if exceeded:
-                updated = {**state, "stop_reason": reason}
-                return _record_and_checkpoint(
+                detail = f"예산 초과로 스킵({reason})"
+                updated = {
+                    **state,
+                    "draft": dict(state.get("resume_draft") or {}),
+                    "stop_reason": reason,
+                    "budget_interrupted_node": state.get("budget_interrupted_node")
+                    or "extract_key_concepts",
+                }
+                updated = _record_and_checkpoint(
                     updated,
                     node_name="extract_key_concepts",
                     latency_sec=time.perf_counter() - t0,
-                    detail=f"예산 초과로 스킵({reason})",
+                    detail=detail,
+                    update_last_completed=False,
                 )
+                self._emit_progress(
+                    node="extract_key_concepts", phase="done", state=updated, detail=detail
+                )
+                return updated
 
             if config.fast_local_mode:
                 updated: WorkflowState = {
                     **state,
                     "section_concepts": [],
+                    "draft": (
+                        dict(state.get("resume_draft") or {})
+                        if state.get("budget_interrupted_node")
+                        else state.get("draft", {})
+                    ),
+                    "resume_draft": {},
+                    "stop_reason": "",
+                    "budget_interrupted_node": "",
                 }
                 detail = "빠른 로컬 모드: 단원 개별 추출 생략 (통합 초안 생성으로 바로 진행)"
                 updated = _record_and_checkpoint(
@@ -652,10 +676,18 @@ class StudyGuideWorkflowRunner:
             updated: WorkflowState = {
                 **state,
                 "section_concepts": concepts_dump,
+                "draft": (
+                    dict(state.get("resume_draft") or {})
+                    if state.get("budget_interrupted_node")
+                    else state.get("draft", {})
+                ),
+                "resume_draft": {},
                 "steps": tracker.steps,
                 "input_tokens": tracker.input_tokens,
                 "output_tokens": tracker.output_tokens,
                 "estimated_cost_usd": tracker.estimated_cost_usd,
+                "stop_reason": "",
+                "budget_interrupted_node": "",
             }
             mode_label = "순차" if is_local_endpoint else "병렬"
             detail = f"총 {len(concepts_dump)}개 단원 {mode_label} 추출 완료 (model={used_model})"
@@ -689,14 +721,25 @@ class StudyGuideWorkflowRunner:
             tracker = _budget_from_state(state)
             exceeded, reason = tracker.check_exceeded()
             if exceeded:
-                fallback = state.get("best_draft") or _build_fallback_draft(state, config)
-                updated = {**state, "draft": fallback, "best_draft": fallback, "stop_reason": reason}
-                return _record_and_checkpoint(
+                detail = f"예산 초과로 폴백 초안 반환({reason})"
+                updated = {
+                    **state,
+                    "draft": dict(state.get("resume_draft") or {}),
+                    "stop_reason": reason,
+                    "budget_interrupted_node": state.get("budget_interrupted_node")
+                    or "draft_summary_and_mcqs",
+                }
+                updated = _record_and_checkpoint(
                     updated,
                     node_name="draft_summary_and_mcqs",
                     latency_sec=time.perf_counter() - t0,
-                    detail=f"예산 초과로 폴백 초안 반환({reason})",
+                    detail=detail,
+                    update_last_completed=False,
                 )
+                self._emit_progress(
+                    node="draft_summary_and_mcqs", phase="done", state=updated, detail=detail
+                )
+                return updated
 
             section_concepts = state.get("section_concepts", [])
             if section_concepts:
@@ -751,12 +794,15 @@ class StudyGuideWorkflowRunner:
             updated: WorkflowState = {
                 **state,
                 "draft": draft_dict,
+                "resume_draft": {},
                 "best_draft": state.get("best_draft") or draft_dict,
                 "best_score": float(state.get("best_score", -1.0)),
                 "steps": tracker.steps,
                 "input_tokens": tracker.input_tokens,
                 "output_tokens": tracker.output_tokens,
                 "estimated_cost_usd": tracker.estimated_cost_usd,
+                "stop_reason": "",
+                "budget_interrupted_node": "",
             }
             detail = f"객관식 {len(draft_dict.get('mcqs', []))}문항({config.num_choices}지선다) 초안 생성"
             updated = _record_and_checkpoint(
@@ -788,18 +834,35 @@ class StudyGuideWorkflowRunner:
             t0 = time.perf_counter()
             tracker = _budget_from_state(state)
 
-            draft_dict = state.get("draft") or state.get("best_draft") or _build_fallback_draft(state, config)
+            active_draft = (
+                state.get("resume_draft") or state.get("draft")
+                if state.get("budget_interrupted_node")
+                else state.get("draft")
+            )
+            draft_dict = active_draft or state.get("best_draft") or _build_fallback_draft(state, config)
 
             # 예산 이미 초과 시 즉시 Graceful Degradation
             exceeded, reason = tracker.check_exceeded()
             if exceeded:
-                updated = {**state, "stop_reason": reason}
-                return _record_and_checkpoint(
+                detail = f"예산 초과로 검증 생략 후 안전 종료({reason})"
+                updated = {
+                    **state,
+                    "draft": dict(active_draft or {}),
+                    "stop_reason": reason,
+                    "budget_interrupted_node": state.get("budget_interrupted_node")
+                    or "evaluate_quality",
+                }
+                updated = _record_and_checkpoint(
                     updated,
                     node_name="evaluate_quality",
                     latency_sec=time.perf_counter() - t0,
-                    detail=f"예산 초과로 검증 생략 후 안전 종료({reason})",
+                    detail=detail,
+                    update_last_completed=False,
                 )
+                self._emit_progress(
+                    node="evaluate_quality", phase="done", state=updated, detail=detail
+                )
+                return updated
 
             prog_checks = run_programmatic_draft_checks(
                 draft_dict,
@@ -845,12 +908,14 @@ class StudyGuideWorkflowRunner:
                 updated = {
                     **state,
                     "draft": draft_dict,
+                    "resume_draft": {},
                     "best_draft": draft_dict,
                     "best_score": final_report.overall_score,
                     "best_rank": list(current_rank),
                     "evaluation": eval_dict,
                     "evaluation_history": history,
                     "stop_reason": stop_reason,
+                    "budget_interrupted_node": "",
                 }
                 detail = (
                     f"로컬 초고속 검증 완료 (코드 정합성={'통과' if prog_ok else '경고'})"
@@ -937,23 +1002,27 @@ class StudyGuideWorkflowRunner:
 
             # 종료 사유 미리 판정
             stop_reason = ""
+            budget_interrupted_node = ""
             post_exceeded, post_reason = tracker.check_exceeded()
             if final_report.passed:
                 stop_reason = "passed_rubric"
-            elif post_exceeded:
+            elif post_exceeded and int(state.get("round_num", 0)) < config.max_rounds:
                 stop_reason = post_reason
+                budget_interrupted_node = "improve_draft"
             elif int(state.get("round_num", 0)) >= config.max_rounds:
                 stop_reason = "max_rounds_reached"
 
             updated: WorkflowState = {
                 **state,
                 "draft": draft_dict,
+                "resume_draft": {},
                 "best_draft": best_draft,
                 "best_score": best_score,
                 "best_rank": best_rank,
                 "evaluation": eval_dict,
                 "evaluation_history": history,
                 "stop_reason": stop_reason,
+                "budget_interrupted_node": budget_interrupted_node,
                 "steps": tracker.steps,
                 "input_tokens": tracker.input_tokens,
                 "output_tokens": tracker.output_tokens,
@@ -983,6 +1052,20 @@ class StudyGuideWorkflowRunner:
         # Node 4-1: improve_draft (Bounded Evaluator-Optimizer 개선 순환)
         # --------------------------------------------------------------
         def improve_draft(state: WorkflowState) -> WorkflowState:
+            previous_draft = (
+                state.get("resume_draft") or state.get("draft") or {}
+                if state.get("budget_interrupted_node")
+                else state.get("draft", {})
+            )
+            if int(state.get("round_num", 0)) >= config.max_rounds:
+                return {
+                    **state,
+                    "draft": dict(previous_draft),
+                    "resume_draft": {},
+                    "stop_reason": "max_rounds_reached",
+                    "budget_interrupted_node": "",
+                }
+
             next_round = int(state.get("round_num", 0)) + 1
             self._emit_progress(
                 node="improve_draft",
@@ -994,19 +1077,31 @@ class StudyGuideWorkflowRunner:
             tracker = _budget_from_state(state)
             exceeded, reason = tracker.check_exceeded()
             if exceeded:
-                updated = {**state, "stop_reason": reason}
-                return _record_and_checkpoint(
+                detail = f"예산 초과로 개선 중단({reason})"
+                updated = {
+                    **state,
+                    "draft": dict(previous_draft),
+                    "stop_reason": reason,
+                    "budget_interrupted_node": state.get("budget_interrupted_node")
+                    or "improve_draft",
+                }
+                updated = _record_and_checkpoint(
                     updated,
                     node_name="improve_draft",
                     latency_sec=time.perf_counter() - t0,
-                    detail=f"예산 초과로 개선 중단({reason})",
+                    detail=detail,
+                    update_last_completed=False,
                 )
+                self._emit_progress(
+                    node="improve_draft", phase="done", state=updated, detail=detail
+                )
+                return updated
 
             route = config.get_route("improve")
             sys_inst, usr_prompt = build_improve_prompt(
                 lecture_title=state["lecture_title"],
                 full_context=state.get("context_text", ""),
-                previous_draft=state.get("draft", {}),
+                previous_draft=previous_draft,
                 evaluation=state.get("evaluation", {}),
                 num_questions=config.num_questions,
                 num_choices=config.num_choices,
@@ -1037,11 +1132,14 @@ class StudyGuideWorkflowRunner:
             updated: WorkflowState = {
                 **state,
                 "draft": res.parsed.model_dump(),
+                "resume_draft": {},
                 "round_num": next_round,
                 "steps": tracker.steps,
                 "input_tokens": tracker.input_tokens,
                 "output_tokens": tracker.output_tokens,
                 "estimated_cost_usd": tracker.estimated_cost_usd,
+                "stop_reason": "",
+                "budget_interrupted_node": "",
             }
             detail = f"라운드 {next_round} 초안 개선 완료 (model={res.model})"
             updated = _record_and_checkpoint(
@@ -1067,9 +1165,10 @@ class StudyGuideWorkflowRunner:
             t0 = time.perf_counter()
 
             # Graceful Degradation: 미통과·예산초과 시 최고 점수 초안(best_draft) 사용
+            pre_export_draft = dict(state.get("draft") or {})
             chosen_dict = (
                 state.get("best_draft")
-                or state.get("draft")
+                or pre_export_draft
                 or _build_fallback_draft(state, config)
             )
             draft_obj = StudyGuideDraft.model_validate(chosen_dict)
@@ -1100,12 +1199,15 @@ class StudyGuideWorkflowRunner:
                         stop_reason = "max_rounds_reached"
                     else:
                         stop_reason = "completed_unverified"
+            interrupted_node = state.get("budget_interrupted_node") or ""
             updated: WorkflowState = {
                 **state,
                 "draft": chosen_dict,
+                "resume_draft": pre_export_draft if interrupted_node else {},
                 "output_txt": txt_content,
                 "output_path": str(out_path),
                 "stop_reason": stop_reason,
+                "budget_interrupted_node": interrupted_node,
             }
             detail = f"UTF-8 TXT 저장 완료: {out_path.name} (stop_reason={stop_reason})"
             updated = _record_and_checkpoint(
@@ -1124,8 +1226,18 @@ class StudyGuideWorkflowRunner:
         # --------------------------------------------------------------
         # 조건부 엣지 라우터
         # --------------------------------------------------------------
+        resumable_nodes = {
+            "extract_key_concepts",
+            "draft_summary_and_mcqs",
+            "evaluate_quality",
+            "improve_draft",
+        }
+
         def route_entry(state: WorkflowState) -> str:
-            """체크포인트 재개(Resume) 시 마지막 완료 노드 다음 단계로 바로 분기한다."""
+            """체크포인트 재개(Resume) 시 예산 중단 단계 또는 마지막 완료 노드 다음 단계로 바로 분기한다."""
+            interrupted = state.get("budget_interrupted_node", "")
+            if interrupted in resumable_nodes:
+                return interrupted
             last = state.get("last_completed_node", "")
             if last == "ingest_and_preprocess":
                 return "extract_key_concepts"
@@ -1139,6 +1251,16 @@ class StudyGuideWorkflowRunner:
                 return "export_txt"
             return "ingest_and_preprocess"
 
+        def route_after_extract(state: WorkflowState) -> str:
+            if state.get("stop_reason"):
+                return "export_txt"
+            return "draft_summary_and_mcqs"
+
+        def route_after_draft(state: WorkflowState) -> str:
+            if state.get("stop_reason"):
+                return "export_txt"
+            return "evaluate_quality"
+
         def route_after_evaluation(state: WorkflowState) -> str:
             """Bounded Evaluator-Optimizer 조건부 엣지 (Hard Stop & Budget Guardrail 적용)."""
             if state.get("stop_reason"):
@@ -1146,11 +1268,6 @@ class StudyGuideWorkflowRunner:
 
             eval_info = state.get("evaluation") or {}
             if eval_info.get("passed"):
-                return "export_txt"
-
-            tracker = _budget_from_state(state)
-            exceeded, _ = tracker.check_exceeded()
-            if exceeded:
                 return "export_txt"
 
             if int(state.get("round_num", 0)) >= config.max_rounds:
@@ -1184,8 +1301,22 @@ class StudyGuideWorkflowRunner:
             },
         )
         builder.add_edge("ingest_and_preprocess", "extract_key_concepts")
-        builder.add_edge("extract_key_concepts", "draft_summary_and_mcqs")
-        builder.add_edge("draft_summary_and_mcqs", "evaluate_quality")
+        builder.add_conditional_edges(
+            "extract_key_concepts",
+            route_after_extract,
+            {
+                "draft_summary_and_mcqs": "draft_summary_and_mcqs",
+                "export_txt": "export_txt",
+            },
+        )
+        builder.add_conditional_edges(
+            "draft_summary_and_mcqs",
+            route_after_draft,
+            {
+                "evaluate_quality": "evaluate_quality",
+                "export_txt": "export_txt",
+            },
+        )
         builder.add_conditional_edges(
             "evaluate_quality",
             route_after_evaluation,
@@ -1248,6 +1379,8 @@ class StudyGuideWorkflowRunner:
             "log_path": str(obs_logger.log_path),
             "checkpoint_path": "",
             "last_completed_node": "",
+            "budget_interrupted_node": "",
+            "resume_draft": {},
             "stop_reason": "",
             "error_message": "",
         }

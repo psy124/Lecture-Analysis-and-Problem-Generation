@@ -265,6 +265,154 @@ def test_checkpoint_resume_from_middle_node() -> None:
     assert all(len(mcq.choices) == 5 for mcq in draft.mcqs)
 
 
+def test_resume_after_pre_draft_budget_exhaustion_continues_generation() -> None:
+    """초안 생성 전 예산 소진으로 폴백 문항이 export_txt까지 저장된 뒤에도 예산을 늘려 재개하면 중단 단계부터 이어서 생성한다."""
+    run_id = "test_resume_budget_pre_draft"
+    input_path = save_uploaded_input(
+        run_id, "db_budget_resume.md", SAMPLE_MD_CONTENT.encode("utf-8")
+    )
+    cp_manager = CheckpointManager()
+
+    # 1) 낮은 토큰 예산으로 실행 -> extract_key_concepts 완료 후 draft_summary_and_mcqs에서 예산 소진
+    low_budget_cfg = PipelineConfig(
+        mock_mode=True,
+        num_questions=5,
+        num_choices=4,
+        max_tokens=100,
+        max_rounds=3,
+    )
+    first_state = StudyGuideWorkflowRunner(
+        config=low_budget_cfg, checkpoint_manager=cp_manager
+    ).run(
+        lecture_title="예산 재개 테스트",
+        input_files=[input_path],
+        run_id=run_id,
+    )
+
+    assert first_state["stop_reason"] == "budget_tokens_exceeded"
+    assert first_state["last_completed_node"] == "export_txt"
+    assert first_state["budget_interrupted_node"] == "draft_summary_and_mcqs"
+    assert any(
+        "기본 선택지" in ch
+        for mcq in first_state["draft"]["mcqs"]
+        for ch in mcq["choices"]
+    )
+    cp_meta = next(c for c in cp_manager.list_checkpoints() if c["run_id"] == run_id)
+    assert cp_meta["budget_interrupted_node"] == "draft_summary_and_mcqs"
+
+    # 2) 예산을 늘리지 않고 재개해도 중단 단계(draft_summary_and_mcqs)가 유실되지 않음
+    still_low_state = StudyGuideWorkflowRunner(
+        config=low_budget_cfg, checkpoint_manager=cp_manager
+    ).resume(run_id)
+    assert still_low_state["stop_reason"] == "budget_tokens_exceeded"
+    assert still_low_state["budget_interrupted_node"] == "draft_summary_and_mcqs"
+
+    # 3) 예산을 늘려 재개 -> 전처리/단원추출 재실행 없이 draft_summary_and_mcqs부터 이어서 생성·검증 완료
+    prev_log_len = len(still_low_state["step_logs"])
+    expanded_cfg = PipelineConfig(
+        mock_mode=True,
+        num_questions=5,
+        num_choices=4,
+        max_tokens=120_000,
+        max_rounds=3,
+    )
+    resumed = StudyGuideWorkflowRunner(
+        config=expanded_cfg, checkpoint_manager=cp_manager
+    ).resume(run_id)
+
+    new_steps = [entry["step_name"] for entry in resumed["step_logs"][prev_log_len:]]
+    assert new_steps[0] == "draft_summary_and_mcqs"
+    assert "ingest_and_preprocess" not in new_steps
+    assert "extract_key_concepts" not in new_steps
+    assert resumed["stop_reason"] == "passed_rubric"
+    assert resumed["budget_interrupted_node"] == ""
+    assert resumed["last_completed_node"] == "export_txt"
+
+    final_draft = StudyGuideDraft.model_validate(resumed["draft"])
+    assert len(final_draft.mcqs) == 5
+    assert not any(
+        "기본 선택지" in ch for mcq in final_draft.mcqs for ch in mcq.choices
+    )
+    exported_txt = Path(resumed["output_path"]).read_text(encoding="utf-8")
+    assert "기본 선택지" not in exported_txt
+
+    # 4) 정상 완료된 뒤 다시 resume 호출 시에는 기존 결과만 다시 내보냄
+    post_complete_len = len(resumed["step_logs"])
+    re_exported = StudyGuideWorkflowRunner(
+        config=expanded_cfg, checkpoint_manager=cp_manager
+    ).resume(run_id)
+    assert [
+        e["step_name"] for e in re_exported["step_logs"][post_complete_len:]
+    ] == ["export_txt"]
+
+
+def test_stepwise_budget_resume_across_extract_evaluate_and_improve() -> None:
+    """단원 추출·품질 검증·초안 개선 각 단계에서 예산 중단 후 단계별로 예산을 늘려 재개할 수 있음을 검증한다."""
+    run_id = "test_resume_budget_all_stages"
+    input_path = save_uploaded_input(
+        run_id, "db_stages.md", SAMPLE_MD_CONTENT.encode("utf-8")
+    )
+    cp_manager = CheckpointManager()
+
+    def _cfg(max_steps: int) -> PipelineConfig:
+        return PipelineConfig(
+            mock_mode=True,
+            num_questions=5,
+            num_choices=4,
+            max_steps=max_steps,
+            max_rounds=3,
+        )
+
+    # max_steps=1: ingest_and_preprocess(1) 완료 후 extract_key_concepts에서 중단
+    s1 = StudyGuideWorkflowRunner(config=_cfg(1), checkpoint_manager=cp_manager).run(
+        lecture_title="단계별 예산 재개",
+        input_files=[input_path],
+        run_id=run_id,
+    )
+    assert s1["stop_reason"] == "budget_steps_exceeded"
+    assert s1["last_completed_node"] == "export_txt"
+    assert s1["budget_interrupted_node"] == "extract_key_concepts"
+    assert s1["section_concepts"] == []
+
+    # max_steps=2: extract_key_concepts(2) 실행 완료 후 draft_summary_and_mcqs에서 중단
+    s2 = StudyGuideWorkflowRunner(config=_cfg(2), checkpoint_manager=cp_manager).resume(run_id)
+    assert s2["stop_reason"] == "budget_steps_exceeded"
+    assert s2["budget_interrupted_node"] == "draft_summary_and_mcqs"
+    assert len(s2["section_concepts"]) >= 2
+
+    # max_steps=3: draft_summary_and_mcqs(3) 실행 완료 후 evaluate_quality에서 중단
+    s3 = StudyGuideWorkflowRunner(config=_cfg(3), checkpoint_manager=cp_manager).resume(run_id)
+    assert s3["stop_reason"] == "budget_steps_exceeded"
+    assert s3["budget_interrupted_node"] == "evaluate_quality"
+    assert not any(
+        "기본 선택지" in ch for mcq in s3["draft"]["mcqs"] for ch in mcq["choices"]
+    )
+
+    # max_steps=4: Round 0 evaluate_quality(4, 미통과) 완료 후 improve_draft 진입 전 중단
+    s4 = StudyGuideWorkflowRunner(config=_cfg(4), checkpoint_manager=cp_manager).resume(run_id)
+    assert s4["stop_reason"] == "budget_steps_exceeded"
+    assert s4["budget_interrupted_node"] == "improve_draft"
+    assert len(s4["evaluation_history"]) == 1
+    assert s4["evaluation_history"][0]["passed"] is False
+
+    # max_steps=5: Round 1 improve_draft(5) 완료 후 Round 1 evaluate_quality에서 중단
+    # (export_txt는 기존 best_draft(Round 0)를 내보내지만, 미검증 개선본 D1은 resume_draft로 보존되어야 함)
+    s5 = StudyGuideWorkflowRunner(config=_cfg(5), checkpoint_manager=cp_manager).resume(run_id)
+    assert s5["stop_reason"] == "budget_steps_exceeded"
+    assert s5["budget_interrupted_node"] == "evaluate_quality"
+    assert s5["round_num"] == 1
+
+    # max_steps=10: 보존된 Round 1 개선 초안(D1)을 evaluate_quality(6)에서 검증해 최종 통과
+    prev_len = len(s5["step_logs"])
+    s6 = StudyGuideWorkflowRunner(config=_cfg(10), checkpoint_manager=cp_manager).resume(run_id)
+    tail_steps = [e["step_name"] for e in s6["step_logs"][prev_len:]]
+    assert tail_steps == ["evaluate_quality", "export_txt"]
+    assert s6["stop_reason"] == "passed_rubric"
+    assert s6["budget_interrupted_node"] == ""
+    assert s6["evaluation"]["passed"] is True
+    assert len(s6["evaluation_history"]) == 2
+
+
 def test_multi_provider_key_detection_and_validation() -> None:
     """멀티 제공사(Gemini/OpenAI/Claude/OpenAI 호환) 키 자동 감지, JSON 추출 및 초기화 검증을 확인한다."""
     assert detect_provider_from_api_key("AIzaSyTestKey123") == "gemini"
