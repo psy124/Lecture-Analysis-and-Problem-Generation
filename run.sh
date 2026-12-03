@@ -7,12 +7,11 @@ echo "============================================================"
 echo "  전공 강의 요점정리 & 객관식 예상문제 생성기 - 원클릭 실행"
 echo "============================================================"
 
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "[오류] python3가 설치되어 있지 않습니다. Python 3.10 이상을 설치해 주세요."
-  exit 1
-fi
-
 if [ ! -x ".venv/bin/python" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "[오류] python3가 설치되어 있지 않습니다. Python 3.10 이상을 설치해 주세요."
+    exit 1
+  fi
   echo "[1/4] 가상환경(.venv) 생성 중..."
   python3 -m venv .venv
 fi

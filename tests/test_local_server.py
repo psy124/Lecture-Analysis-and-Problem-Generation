@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -86,6 +87,69 @@ def test_launchers_invoke_local_server_module():
     run_sh = (PROJECT_ROOT / "run.sh").read_text(encoding="utf-8")
     assert "-m src.local_server" in run_bat
     assert "-m src.local_server" in run_sh
+    # 기존 .venv 인터프리터 확인이 시스템 python 탐색(where python / command -v python3)보다 먼저 수행되어야 함
+    assert run_bat.index(r'.venv\Scripts\python.exe') < run_bat.index("where python")
+    assert run_sh.index(".venv/bin/python") < run_sh.index("command -v python3")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows cmd.exe 배치 스크립트 전용 검증")
+def test_run_bat_runs_with_existing_venv_even_without_system_python_in_path(tmp_path: Path):
+    """시스템 PATH에 python/py가 없어도 기존 .venv\\Scripts\\python.exe가 정상이면 run.bat이 종료되지 않고 실행된다."""
+    import subprocess
+    import venv
+
+    raw_bat = (PROJECT_ROOT / "run.bat").read_text(encoding="utf-8")
+    # 테스트 중 브라우저 오픈 및 대화형 pause 대기만 제거하고 나머지 배치 분기 로직은 그대로 검증
+    test_bat_lines = [
+        line
+        for line in raw_bat.splitlines()
+        if "webbrowser.open" not in line and line.strip().lower() != "pause"
+    ]
+    test_bat = tmp_path / "run.bat"
+    test_bat.write_bytes(("\r\n".join(test_bat_lines) + "\r\n").encode("utf-8"))
+
+    system32 = Path(r"C:\Windows\System32")
+    minimal_env = {
+        "SystemRoot": r"C:\Windows",
+        "COMSPEC": str(system32 / "cmd.exe"),
+        "PATH": str(system32),
+    }
+
+    # 1) .venv도 없고 PATH에 python/py도 없으면 Python 미설치 오류(exit 1) 반환
+    no_venv_proc = subprocess.run(
+        [str(system32 / "cmd.exe"), "/c", str(test_bat)],
+        cwd=str(tmp_path),
+        env=minimal_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert no_venv_proc.returncode == 1
+    assert "[ERROR] Python is not installed" in no_venv_proc.stdout
+
+    # 2) 정상 .venv가 존재하면 PATH에 python/py가 전혀 없어도 .venv 인터프리터로 끝까지 실행(exit 0)
+    venv.EnvBuilder(with_pip=False).create(tmp_path / ".venv")
+    (tmp_path / ".venv" / ".deps_installed").write_text("", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "local_server.py").write_text(
+        'print("MOCK_LOCAL_SERVER_OK")\n', encoding="utf-8"
+    )
+    (tmp_path / "streamlit.py").write_text(
+        'print("MOCK_STREAMLIT_OK")\n', encoding="utf-8"
+    )
+
+    ok_proc = subprocess.run(
+        [str(system32 / "cmd.exe"), "/c", str(test_bat)],
+        cwd=str(tmp_path),
+        env=minimal_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + "\n" + ok_proc.stderr
+    assert "[ERROR] Python is not installed" not in ok_proc.stdout
+    assert "MOCK_LOCAL_SERVER_OK" in ok_proc.stdout
+    assert "MOCK_STREAMLIT_OK" in ok_proc.stdout
 
 
 def test_pick_optimal_local_model_and_auto_resolve(monkeypatch: pytest.MonkeyPatch):

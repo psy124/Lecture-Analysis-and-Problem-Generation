@@ -8,19 +8,34 @@ echo   Lecture Study Guide and MCQ Generator - One-Click Launcher
 echo ============================================================
 echo.
 
-where python >nul 2>&1
-if errorlevel 1 goto :no_python
+if not exist ".venv\Scripts\python.exe" goto :find_system_python
+".venv\Scripts\python.exe" -V >nul 2>&1
+if not errorlevel 1 goto :check_deps
 
-if exist ".venv\Scripts\python.exe" goto :check_deps
+:find_system_python
+where python >nul 2>&1
+if errorlevel 1 goto :check_py_launcher
+python -V >nul 2>&1
+if errorlevel 1 goto :check_py_launcher
 echo [1/4] Creating virtual environment in .venv...
-python -m venv .venv
+python -m venv --clear .venv
+if errorlevel 1 goto :venv_fail
+goto :check_deps
+
+:check_py_launcher
+where py >nul 2>&1
+if errorlevel 1 goto :no_python
+py -3 -V >nul 2>&1
+if errorlevel 1 goto :no_python
+echo [1/4] Creating virtual environment in .venv...
+py -3 -m venv --clear .venv
 if errorlevel 1 goto :venv_fail
 
 :check_deps
 if exist ".venv\.deps_installed" goto :deps_ok
 echo [2/4] Installing required packages - first run only, ~30-60s...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>&1
-".venv\Scripts\pip.exe" install -r requirements.txt
+".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto :pip_fail
 type nul > ".venv\.deps_installed"
 goto :start_ollama
@@ -38,7 +53,7 @@ echo Close this window or press Ctrl+C to stop the server.
 echo.
 
 start /b "" ".venv\Scripts\python.exe" -c "import time, webbrowser; time.sleep(2.5); webbrowser.open('http://localhost:8501')"
-".venv\Scripts\streamlit.exe" run app.py --server.headless true --server.port 8501 --browser.gatherUsageStats false
+".venv\Scripts\python.exe" -m streamlit run app.py --server.headless true --server.port 8501 --browser.gatherUsageStats false
 if errorlevel 1 goto :app_fail
 goto :eof
 
