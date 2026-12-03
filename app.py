@@ -1038,12 +1038,12 @@ def main() -> None:
             placeholder="예: 데이터베이스 시스템 1~6주차",
         ).strip()
         uploaded_files = st.file_uploader(
-            "강의 자료 업로드 (.pdf, .txt, .md 다중 업로드 지원)",
-            type=["pdf", "txt", "md"],
+            "강의 자료 업로드 (.pdf, .txt, .md, 이미지 다중 업로드 지원)",
+            type=["pdf", "txt", "md", "png", "jpg", "jpeg", "webp"],
             accept_multiple_files=True,
             help=(
                 f"파일당 최대 {MAX_UPLOAD_FILE_SIZE_MB}MB, 총 {MAX_TOTAL_UPLOAD_SIZE_MB}MB까지 지원합니다. "
-                "텍스트 레이어가 없는 이미지 전용 스캔 PDF는 현재 OCR을 지원하지 않습니다."
+                "스캔/이미지 슬라이드가 포함된 PDF 및 이미지 파일(.png, .jpg, .webp)도 자동으로 OCR 텍스트 추출을 수행합니다."
             ),
         )
 
@@ -1087,7 +1087,7 @@ def main() -> None:
                 f"또는 `Mock 테스트 모드`를 선택하세요."
             )
         elif not uploaded_files and not use_sample_in_mock:
-            st.warning("최소 1개 이상의 강의 자료 파일(.pdf, .txt, .md)을 업로드하세요.")
+            st.warning("최소 1개 이상의 강의 자료 파일(.pdf, .txt, .md, 이미지)을 업로드하세요.")
         else:
             run_id = f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
             saved_paths: list[Path] = []

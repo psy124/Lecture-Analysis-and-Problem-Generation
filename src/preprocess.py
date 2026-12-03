@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import re
+import tempfile
 import unicodedata
+from collections import Counter
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import src.config as app_config
+from src.ocr import is_ocr_available, ocr_image_files, prepare_image_for_ocr
 from src.schemas import DocumentPage
+
+SUPPORTED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
 # 제어문자 제거용 패턴 (\n=0x0A, \t=0x09는 유지하고 깨진 제어문자만 제거)
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
@@ -189,12 +194,182 @@ def _detect_section_title(text: str, fallback: str) -> str:
     return fallback
 
 
+def _adaptive_pdf_matrix(
+    rect: Any,
+    *,
+    target_long: float = 2200.0,
+    max_side: float = 3500.0,
+) -> Any:
+    """PDF 페이지/영역 크기에 맞춰 OCR 최적 해상도(장변 ~2200px, 상한 3500px) 변환 행렬을 계산한다."""
+    import pymupdf  # type: ignore
+
+    long_pt = max(1.0, float(max(rect.width, rect.height)))
+    scale = max(1.0, min(3.0, target_long / long_pt))
+    if long_pt * scale > max_side:
+        scale = max_side / long_pt
+    return pymupdf.Matrix(scale, scale)
+
+
+def _merge_page_text_with_image_ocr(base_text: str, crop_ocr_texts: list[str]) -> str:
+    """기존 PDF 텍스트와 슬라이드 내 삽입 이미지 OCR 텍스트를 중복 없이 병합한다."""
+    base_compact = re.sub(r"\s+", "", base_text).lower()
+    seen_norm: set[str] = set()
+    unique_lines: list[str] = []
+
+    for block in crop_ocr_texts:
+        for raw_line in block.splitlines():
+            cleaned = minimal_clean_text(raw_line)
+            if not cleaned:
+                continue
+            compact = re.sub(r"\s+", "", cleaned).lower()
+            # 1글자 테두리 노이즈 제거 (단, 한글 음절은 유지)
+            if len(compact) < 2 and not re.match(r"^[가-힣]$", compact):
+                continue
+            if compact in seen_norm:
+                continue
+            if len(compact) >= 4 and compact in base_compact:
+                continue
+            seen_norm.add(compact)
+            unique_lines.append(cleaned)
+
+    if not unique_lines:
+        return base_text
+    joined_ocr = "\n".join(unique_lines)
+    return f"{base_text.rstrip()}\n\n[슬라이드 내 이미지 텍스트]\n{joined_ocr}"
+
+
+def _extract_pdf_images_via_ocr(
+    file_path: Path,
+    pages: list[tuple[int, str]],
+    image_empty_indices: set[int],
+) -> tuple[list[tuple[int, str]], int, int]:
+    """PyMuPDF로 텍스트가 없는 이미지 슬라이드 전체와 혼합 슬라이드 내 대형 삽입 이미지를 일괄 OCR 추출한다.
+
+    Returns:
+        (보강된 pages 리스트, OCR로 복구된 빈 페이지 수, 삽입 이미지 OCR로 보강된 혼합 페이지 수)
+    """
+    if not is_ocr_available():
+        return pages, 0, 0
+
+    import pymupdf  # type: ignore
+
+    updated_pages = list(pages)
+    ocr_recovered_pages = 0
+    ocr_enriched_pages = 0
+
+    with tempfile.TemporaryDirectory(prefix="pdf_ocr_") as tmp_dir:
+        tdir = Path(tmp_dir)
+        full_page_tasks: dict[int, Path] = {}
+        crop_tasks_by_page: dict[int, list[Path]] = {}
+        all_image_paths: list[Path] = []
+
+        with pymupdf.open(str(file_path)) as doc:
+            # 여러 텍스트 페이지에 동일하게 반복되는 배경/로고 템플릿 이미지(xref)는 중복 OCR에서 제외
+            non_empty_xref_counts: Counter[int] = Counter()
+            for idx, page in enumerate(doc, start=1):
+                if minimal_clean_text(updated_pages[idx - 1][1]):
+                    try:
+                        page_xrefs = {
+                            int(info.get("xref", 0) or 0)
+                            for info in page.get_image_info(xrefs=True)
+                            if int(info.get("xref", 0) or 0) > 0
+                        }
+                        for xr in page_xrefs:
+                            non_empty_xref_counts[xr] += 1
+                    except Exception:
+                        continue
+
+            for idx, page in enumerate(doc, start=1):
+                cur_text = updated_pages[idx - 1][1]
+                if not minimal_clean_text(cur_text):
+                    # 텍스트 레이어가 비어 있는 슬라이드: 이미지 또는 충분한 벡터 도형이 있으면 슬라이드 전체 렌더링 후 OCR
+                    should_ocr_full = idx in image_empty_indices
+                    if not should_ocr_full:
+                        try:
+                            should_ocr_full = len(page.get_drawings()) >= 12
+                        except Exception:
+                            should_ocr_full = False
+                    if should_ocr_full and page.rect.width >= 32 and page.rect.height >= 32:
+                        img_path = tdir / f"p{idx:04d}_full.jpg"
+                        mat = _adaptive_pdf_matrix(page.rect, target_long=2200.0)
+                        pix = page.get_pixmap(matrix=mat, alpha=False)
+                        if pix.width >= 48 and pix.height >= 48:
+                            pix.pil_save(str(img_path), format="JPEG", quality=93)
+                            full_page_tasks[idx] = img_path
+                            all_image_paths.append(img_path)
+                else:
+                    # 텍스트가 일부 존재하는 혼합 슬라이드: 본문 내 대형 다이어그램/코드 캡처 이미지를 위치순으로 추출해 OCR
+                    try:
+                        infos = page.get_image_info(xrefs=True)
+                    except Exception:
+                        infos = []
+                    candidate_rects: list[Any] = []
+                    for info in infos:
+                        xref = int(info.get("xref", 0) or 0)
+                        if xref > 0 and non_empty_xref_counts[xref] >= 5:
+                            continue
+                        im_w = int(info.get("width", 0) or 0)
+                        im_h = int(info.get("height", 0) or 0)
+                        if im_w < 160 or im_h < 80 or (im_w * im_h) < 25_000:
+                            continue
+                        bbox = pymupdf.Rect(info.get("bbox", (0, 0, 0, 0))) & page.rect
+                        if bbox.is_empty or bbox.width < 90 or bbox.height < 40:
+                            continue
+                        if any(
+                            abs(bbox.x0 - prev.x0) < 4.0
+                            and abs(bbox.y0 - prev.y0) < 4.0
+                            and abs(bbox.x1 - prev.x1) < 4.0
+                            and abs(bbox.y1 - prev.y1) < 4.0
+                            for prev in candidate_rects
+                        ):
+                            continue
+                        candidate_rects.append(bbox)
+
+                    candidate_rects.sort(key=lambda r: (round(float(r.y0) / 20.0), float(r.x0)))
+                    for crop_idx, bbox in enumerate(candidate_rects):
+                        crop_path = tdir / f"p{idx:04d}_crop{crop_idx:02d}.jpg"
+                        mat = _adaptive_pdf_matrix(bbox, target_long=1800.0)
+                        pix = page.get_pixmap(matrix=mat, clip=bbox, alpha=False)
+                        if pix.width >= 48 and pix.height >= 48:
+                            pix.pil_save(str(crop_path), format="JPEG", quality=93)
+                            crop_tasks_by_page.setdefault(idx, []).append(crop_path)
+                            all_image_paths.append(crop_path)
+
+        if not all_image_paths:
+            return updated_pages, 0, 0
+
+        ocr_map = ocr_image_files(all_image_paths)
+
+        for idx, img_path in full_page_tasks.items():
+            ocr_txt = ocr_map.get(str(img_path), "")
+            if minimal_clean_text(ocr_txt):
+                updated_pages[idx - 1] = (idx, ocr_txt)
+                image_empty_indices.discard(idx)
+                ocr_recovered_pages += 1
+
+        for idx, crop_paths in crop_tasks_by_page.items():
+            crop_texts = [
+                ocr_map.get(str(cp), "")
+                for cp in crop_paths
+                if minimal_clean_text(ocr_map.get(str(cp), ""))
+            ]
+            if not crop_texts:
+                continue
+            orig_text = updated_pages[idx - 1][1]
+            merged_text = _merge_page_text_with_image_ocr(orig_text, crop_texts)
+            if merged_text != orig_text:
+                updated_pages[idx - 1] = (idx, merged_text)
+                ocr_enriched_pages += 1
+
+    return updated_pages, ocr_recovered_pages, ocr_enriched_pages
+
+
 def _read_pdf_pages_with_stats(
     file_path: Path,
     *,
     max_pdf_pages: int | None = None,
 ) -> tuple[list[tuple[int, str]], dict[str, int]]:
-    """PDF 파일을 PyMuPDF 우선 + 빈 페이지별 pypdf 폴백으로 읽고 추출 통계를 반환한다."""
+    """PDF 파일을 PyMuPDF + pypdf 폴백 + 이미지 OCR로 읽고 추출 통계를 반환한다."""
     page_limit = max_pdf_pages if max_pdf_pages is not None else app_config.MAX_PDF_PAGES
     pages: list[tuple[int, str]] = []
     stats = {
@@ -202,6 +377,8 @@ def _read_pdf_pages_with_stats(
         "empty_pages": 0,
         "image_only_pages": 0,
         "pypdf_fallback_pages": 0,
+        "ocr_recovered_pages": 0,
+        "ocr_enriched_pages": 0,
     }
     pymupdf_error: Exception | None = None
     pypdf_error: Exception | None = None
@@ -230,7 +407,7 @@ def _read_pdf_pages_with_stats(
                     except Exception:
                         pass
 
-        # PyMuPDF에서 텍스트가 비어 있던 페이지만 pypdf로 페이지 단위 보완
+        # 1) PyMuPDF에서 텍스트가 비어 있던 페이지만 pypdf로 페이지 단위 보완
         if empty_indices:
             try:
                 from pypdf import PdfReader  # type: ignore
@@ -245,6 +422,16 @@ def _read_pdf_pages_with_stats(
                             image_empty_indices.discard(idx)
             except Exception as exc:
                 pypdf_error = exc
+
+        # 2) 이미지 전용 슬라이드 및 슬라이드 내 대형 삽입 이미지(표/다이어그램/코드 캡처) 일괄 OCR 추출
+        try:
+            pages, ocr_recovered, ocr_enriched = _extract_pdf_images_via_ocr(
+                file_path, pages, image_empty_indices
+            )
+            stats["ocr_recovered_pages"] = ocr_recovered
+            stats["ocr_enriched_pages"] = ocr_enriched
+        except Exception:
+            pass
 
         stats["empty_pages"] = sum(1 for _, t in pages if not minimal_clean_text(t))
         stats["image_only_pages"] = len(image_empty_indices)
@@ -362,19 +549,52 @@ def _read_txt_pages(file_path: Path) -> list[tuple[int, str, str]]:
     return pages or [(1, file_path.stem, raw)]
 
 
+def _ocr_standalone_images(image_files: list[Path]) -> dict[Path, str]:
+    """업로드된 단일 이미지 파일(.png, .jpg, .jpeg, .webp) 목록을 일괄 정규화 및 OCR 처리한다."""
+    if not image_files or not is_ocr_available():
+        return {p: "" for p in image_files}
+
+    with tempfile.TemporaryDirectory(prefix="img_ocr_") as tmp_dir:
+        tdir = Path(tmp_dir)
+        prepared_map: dict[Path, Path] = {}
+        for idx, src_path in enumerate(image_files):
+            dst_path = tdir / f"img_{idx:04d}.jpg"
+            if prepare_image_for_ocr(src_path, dst_path):
+                prepared_map[src_path] = dst_path
+
+        if not prepared_map:
+            return {p: "" for p in image_files}
+
+        raw_ocr = ocr_image_files(list(prepared_map.values()))
+        return {
+            src_path: raw_ocr.get(str(dst_path), "")
+            for src_path in image_files
+            for dst_path in ([prepared_map[src_path]] if src_path in prepared_map else [])
+        }
+
+
 def load_and_preprocess_files(
     file_paths: Iterable[Path],
     *,
     warnings_out: list[str] | None = None,
     max_pdf_pages: int | None = None,
 ) -> list[DocumentPage]:
-    """여러 강의 자료 파일(.pdf, .txt, .md)을 로드하고 전처리된 DocumentPage 리스트를 반환한다."""
+    """여러 강의 자료 파일(.pdf, .txt, .md, .png, .jpg, .jpeg, .webp)을 로드하고 전처리된 DocumentPage 리스트를 반환한다."""
+    path_list = list(file_paths)
     document_pages: list[DocumentPage] = []
     scanned_full_pdfs: list[str] = []
+    empty_image_files: list[str] = []
     total_pdf_limit = max_pdf_pages if max_pdf_pages is not None else app_config.MAX_PDF_PAGES
     cumulative_pdf_pages = 0
 
-    for path in file_paths:
+    standalone_images = [
+        p for p in path_list if p.suffix.lower() in SUPPORTED_IMAGE_SUFFIXES
+    ]
+    image_ocr_results = (
+        _ocr_standalone_images(standalone_images) if standalone_images else {}
+    )
+
+    for path in path_list:
         suffix = path.suffix.lower()
         source_name = path.name
 
@@ -427,8 +647,8 @@ def load_and_preprocess_files(
                 scanned_full_pdfs.append(source_name)
                 if warnings_out is not None:
                     warnings_out.append(
-                        f"'{source_name}'({total_pdf_pages}페이지)에서 추출 가능한 텍스트를 찾지 못했습니다. "
-                        f"텍스트 레이어가 없는 이미지 전용 스캔 PDF일 가능성이 높으며, 현재 버전은 OCR을 지원하지 않습니다."
+                        f"'{source_name}'({total_pdf_pages}페이지)에서 텍스트 레이어 및 이미지 OCR 추출을 모두 시도했으나 "
+                        f"인식 가능한 텍스트를 찾지 못했습니다 (글자가 없는 이미지 전용 스캔 PDF일 수 있습니다)."
                     )
             elif total_pdf_pages > 0 and (
                 image_only_pages > 0
@@ -442,8 +662,31 @@ def load_and_preprocess_files(
                     )
                     warnings_out.append(
                         f"'{source_name}'의 총 {total_pdf_pages}페이지 중 {empty_pdf_pages}페이지{img_note}에서 "
-                        f"텍스트가 추출되지 않았습니다. 스캔/이미지 슬라이드는 현재 OCR을 지원하지 않아 요약·출제에서 제외됩니다."
+                        f"OCR 시도 후에도 인식 가능한 텍스트가 추출되지 않아 요약·출제에서 제외되었습니다."
                     )
+        elif suffix in SUPPORTED_IMAGE_SUFFIXES:
+            raw_text = image_ocr_results.get(path, "")
+            clean_text = minimal_clean_text(raw_text)
+            if not clean_text:
+                empty_image_files.append(source_name)
+                if warnings_out is not None:
+                    warnings_out.append(
+                        f"이미지 파일 '{source_name}'에서 OCR로 인식 가능한 텍스트를 찾지 못했습니다."
+                    )
+                continue
+            section_title = _detect_section_title(clean_text, path.stem)
+            document_pages.append(
+                DocumentPage(
+                    source=source_name,
+                    page=1,
+                    section=section_title,
+                    raw_text=raw_text,
+                    clean_text=clean_text,
+                    sentences=split_korean_sentences(clean_text),
+                    keywords=extract_keywords(clean_text),
+                    token_count=estimate_tokens(clean_text),
+                )
+            )
         elif suffix == ".md":
             for page_no, section_title, raw_text in _read_markdown_sections(path):
                 clean_text = minimal_clean_text(raw_text)
@@ -480,15 +723,18 @@ def load_and_preprocess_files(
                 )
         else:
             raise ValueError(
-                f"지원하지 않는 파일 형식입니다: {source_name} (.pdf, .txt, .md만 지원)"
+                f"지원하지 않는 파일 형식입니다: {source_name} (.pdf, .txt, .md, .png, .jpg, .jpeg, .webp만 지원)"
             )
 
     if not document_pages:
         if scanned_full_pdfs:
             raise ValueError(
-                f"업로드된 PDF({', '.join(scanned_full_pdfs)})에서 텍스트를 추출하지 못했습니다. "
-                f"텍스트 레이어가 없는 이미지 전용 스캔 PDF일 가능성이 높습니다. "
-                f"현재 버전은 OCR을 지원하지 않으므로 텍스트 선택이 가능한 PDF 또는 TXT/MD 파일로 변환해 업로드해 주세요."
+                f"업로드된 PDF({', '.join(scanned_full_pdfs)})에서 텍스트 레이어 및 OCR 추출을 시도했으나 텍스트를 찾지 못했습니다. "
+                f"글자가 없는 이미지 전용 스캔 PDF이거나 해상도가 너무 낮을 수 있습니다."
+            )
+        if empty_image_files:
+            raise ValueError(
+                f"업로드된 이미지({', '.join(empty_image_files)})에서 OCR로 텍스트를 추출하지 못했습니다."
             )
         raise ValueError("업로드된 파일에서 추출 가능한 텍스트를 찾지 못했습니다.")
 

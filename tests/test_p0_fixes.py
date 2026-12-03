@@ -1274,3 +1274,86 @@ def test_local_fast_mode_never_fabricates_scores_and_flags_missing_citation_tags
     assert auto_df_warn.loc[0, "출처 태그 표기"] == "누락"
     assert rubric_df_warn.loc[0, "출처 정확성"] == "미평가"
     assert rubric_df_warn.loc[0, "원문 충실도"] == "미평가"
+
+
+def _render_text_png_bytes(lines: list[str], *, width: int = 900, height: int = 420) -> bytes:
+    """PyMuPDF로 텍스트를 그린 뒤 PNG 이미지 바이트로 래스터화한다 (텍스트 레이어 없는 슬라이드/삽입 이미지 생성용)."""
+    tmp_doc = pymupdf.open()
+    pg = tmp_doc.new_page(width=width, height=height)
+    y = 70
+    for line in lines:
+        pg.insert_text((48, y), line, fontsize=28)
+        y += 52
+    png_bytes = pg.get_pixmap(alpha=False).tobytes("png")
+    tmp_doc.close()
+    return png_bytes
+
+
+def test_pdf_image_slide_mixed_embedded_image_and_standalone_image_ocr(
+    tmp_path: Path,
+) -> None:
+    """이미지 전용 슬라이드 PDF, 혼합 슬라이드 내 삽입 이미지, 단일 PNG 이미지에서 OCR로 텍스트를 추출한다."""
+    from src.ocr import is_ocr_available
+
+    if not is_ocr_available():
+        pytest.skip("현재 환경에 사용 가능한 로컬 OCR 백엔드가 없습니다.")
+
+    # 1) 1페이지는 이미지 전용 슬라이드(텍스트 레이어 0자), 2페이지는 제목 텍스트 + 대형 삽입 이미지인 혼합 PDF 생성
+    slide1_png = _render_text_png_bytes(
+        [
+            "Chapter 1 Tokenization Basics",
+            "Subword BPE merges frequent symbol pairs.",
+        ]
+    )
+    embedded_png = _render_text_png_bytes(
+        [
+            "WordPiece maximizes likelihood score.",
+            "Morphological analyzer extracts Korean nouns.",
+        ]
+    )
+
+    mixed_pdf = tmp_path / "image_and_mixed_slides.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=900, height=500)
+    p1.insert_image(pymupdf.Rect(0, 0, 900, 500), stream=slide1_png)
+
+    p2 = doc.new_page(width=900, height=600)
+    p2.insert_text((40, 50), "Chapter 2 Subword Comparison", fontsize=24)
+    p2.insert_image(pymupdf.Rect(40, 90, 860, 520), stream=embedded_png)
+    doc.save(str(mixed_pdf))
+    doc.close()
+
+    # 2) 단일 이미지 파일(.png) 생성
+    standalone_png = tmp_path / "slide_extra.png"
+    standalone_png.write_bytes(
+        _render_text_png_bytes(["Standalone Slide Image", "Unicode NFC normalization keeps math."])
+    )
+
+    warns: list[str] = []
+    pages = load_and_preprocess_files([mixed_pdf, standalone_png], warnings_out=warns)
+
+    assert not warns
+    assert len(pages) == 3
+    assert "BPE" in pages[0].clean_text
+    assert "Chapter 2 Subword Comparison" in pages[1].clean_text
+    assert "WordPiece" in pages[1].clean_text
+    assert pages[2].source == "slide_extra.png"
+    assert "NFC" in pages[2].clean_text
+
+
+def test_real_week02_mixed_image_pdf_extracts_all_44_pages() -> None:
+    """실제 44페이지 혼합 이미지 강의 PDF(02_텍스트 전처리와 토큰화.pdf)가 있으면 44페이지 전량 추출을 검증한다."""
+    from src.ocr import is_ocr_available
+
+    sample_pdfs = sorted((PROJECT_ROOT / "workspace" / "inputs").glob("*/*02_*토큰화*.pdf"))
+    if not sample_pdfs or not is_ocr_available():
+        pytest.skip("샘플 44페이지 혼합 이미지 PDF 또는 OCR 백엔드가 없습니다.")
+
+    warns: list[str] = []
+    pages = load_and_preprocess_files([sample_pdfs[0]], warnings_out=warns)
+    assert len(pages) == 44
+    assert not warns
+    merged_text = "\n".join(p.clean_text for p in pages)
+    assert "Raw Data" in merged_text
+    assert "BPE" in merged_text
+    assert "WordPiece" in merged_text
