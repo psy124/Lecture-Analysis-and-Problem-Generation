@@ -16,10 +16,11 @@ if [ ! -x ".venv/bin/python" ]; then
   python3 -m venv .venv
 fi
 
-if [ ! -f ".venv/.deps_installed" ]; then
-  echo "[2/4] 필수 패키지 설치 중 (최초 1회만 소요)..."
-  .venv/bin/pip install -r requirements.txt
-  touch .venv/.deps_installed
+if [ ! -f ".venv/.deps_installed" ] || ! cmp -s requirements.txt ".venv/.deps_installed"; then
+  echo "[2/4] 필수 패키지 설치 중 (최초 1회 또는 업데이트 시 소요)..."
+  .venv/bin/python -m pip install --upgrade pip >/dev/null 2>&1 || true
+  .venv/bin/python -m pip install -r requirements.txt
+  cp requirements.txt ".venv/.deps_installed"
 else
   echo "[2/4] 패키지 설치 완료됨 (바로 실행합니다)"
 fi

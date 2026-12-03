@@ -1,6 +1,6 @@
 # 강의 자료 요약정리 & 객관식 예상문제 생성기
 
-대학교 전공 강의 자료(`.pdf`, `.txt`, `.md`)를 업로드하면 핵심 내용을 흐름별로 요약 정리하고, 시험 대비 **100% 객관식 예상문제**(정답·근거·오답 해설·출처 페이지 포함)를 생성해 `.txt` 파일로 다운로드할 수 있는 Streamlit 앱입니다.
+대학교 전공 강의 자료(`.pdf`, `.txt`, `.md`, 이미지 슬라이드 `.png`/`.jpg`/`.webp`)를 업로드하면 핵심 내용을 흐름별로 요약 정리하고, 시험 대비 **100% 객관식 예상문제**(정답·근거·오답 해설·출처 페이지 포함)를 생성해 `.txt` 파일로 다운로드할 수 있는 Streamlit 앱입니다.
 
 **Google Gemini, OpenAI (GPT), Anthropic (Claude), OpenAI 호환 API(OpenRouter / DeepSeek / Groq / Upstage / 로컬 Ollama)** 중 사용자가 보유한 어떤 API 키든 입력해 바로 사용할 수 있습니다.
 
@@ -8,16 +8,21 @@
 
 ## 가장 쉬운 실행 방법 (더블클릭 1번)
 
+> **사전 준비**: 실행할 PC에 **Python 3.10 이상**이 설치되어 있어야 합니다. (로컬 무료 AI 모드를 쓰려면 [Ollama](https://ollama.com) 설치 권장)
+
 ### Windows 사용자
-폴더 안의 **`run.bat`** 파일을 **더블클릭**하면 끝입니다!
-- 최초 1회만 가상환경(`.venv`) 생성과 필수 패키지 설치를 자동으로 처리합니다.
+압축을 푼 뒤 폴더 안의 **`run.bat`** 파일을 **더블클릭**하면 끝입니다!
+- 최초 1회(또는 `requirements.txt` 변경 시)만 가상환경(`.venv`) 생성과 필수 패키지 설치를 자동으로 처리합니다.
+- Windows에서는 별도 OCR 설치 없이도 내장 `Windows.Media.Ocr`로 스캔/이미지 슬라이드 PDF를 즉시 추출합니다.
 - 두 번째 실행부터는 바로 브라우저(`http://localhost:8501`)가 열립니다.
 
 ### macOS / Linux 사용자
 ```bash
-chmod +x run.sh
 ./run.sh
 ```
+- macOS / Linux에서 이미지 전용 스캔 슬라이드 한글 OCR까지 사용하려면 `tesseract`(`kor` 언어팩 포함)를 설치해 주세요:
+  - macOS: `brew install tesseract tesseract-lang`
+  - Ubuntu/Debian: `sudo apt-get install -y tesseract-ocr tesseract-ocr-kor`
 
 ---
 
@@ -34,7 +39,7 @@ chmod +x run.sh
 
 ## 핵심 아키텍처 요약
 
-1. **문서 전처리 (`src/preprocess.py`)**: PDF(`pypdf`/`PyMuPDF`)·TXT·MD 파싱, NFC 최소 전처리(수식/코드 보존), `kiwipiepy` 문장 분리 및 명사 추출
+1. **문서·이미지 전처리 (`src/preprocess.py`, `src/ocr.py`)**: PDF(`PyMuPDF`/`pypdf`)·이미지 슬라이드 일괄 OCR(`Windows.Media.Ocr`/`Tesseract`/`RapidOCR`)·TXT·MD 파싱, NFC 최소 전처리(수식/코드 보존), `kiwipiepy` 문장 분리 및 명사 추출
 2. **컨텍스트 전략 자동 분기 (`src/retriever.py`)**: 문서 길이에 따라 **Long Context** 또는 **로컬 Hybrid RAG(Dense + BM25 + RRF)** 자동 선택
 3. **멀티 제공사 LLM 엔진 (`src/llm_client.py`)**: Gemini(`response_schema`) · OpenAI(`chat.completions.parse`) · Claude(Forced Tool Use) · OpenAI 호환 API 모두 Pydantic Structured Output 보장
 4. **LangGraph 결정론적 워크플로우 (`src/workflow.py`)**: `전처리 → 단원 병렬 추출(Sectioning) → 요약/객관식 초안 생성 → 독립 Verifier 루브릭 검증/개선(Hard Stop max_rounds=3) → UTF-8 TXT 출력`
@@ -51,5 +56,10 @@ chmod +x run.sh
   ```
 - **단위·통합 테스트 실행**:
   ```powershell
-  .venv\Scripts\pytest.exe -v
+  .venv\Scripts\python.exe -m pytest -v
+  ```
+- **다른 PC 전달용 클린 포터블 배포본(`.zip`) 생성**:
+  `build_release.bat` 더블클릭 또는 아래 명령을 실행하면 API 키(`.env`), `.venv`, 개인 작업 파일(`workspace/*`)이 모두 제외된 배포용 압축 파일(`dist/Lecture-Study-Guide-Generator-portable.zip`)과 SHA-256 체크섬이 자동 생성·검증됩니다.
+  ```powershell
+  .venv\Scripts\python.exe scripts\build_release.py
   ```

@@ -1,9 +1,9 @@
 """PDF 슬라이드·삽입 이미지 및 이미지 파일용 오프라인 일괄 OCR 엔진.
 
 우선순위:
-1. rapidocr_onnxruntime (설치된 경우 — Windows/macOS/Linux 공통)
-2. pytesseract + tesseract CLI (설치된 경우 — Windows/macOS/Linux 공통)
-3. Windows 내장 WinRT Windows.Media.Ocr (추가 패키지 설치 없이 즉시 동작, 한국어·영어 동시 인식)
+1. Windows 환경: Windows 내장 WinRT Windows.Media.Ocr 우선 (한국어·영어 네이티브 인식, 무설치 즉시 동작)
+2. pytesseract + tesseract CLI (설치된 경우 — macOS/Linux/Windows 공통 kor+eng 인식)
+3. rapidocr_onnxruntime (설치된 경우 — 보조 ONNX OCR 백엔드)
 """
 
 from __future__ import annotations
@@ -323,12 +323,18 @@ def ocr_image_files(image_paths: Sequence[Path]) -> dict[str, str]:
     if not image_paths or not is_ocr_available():
         return {str(p): "" for p in image_paths}
 
-    rapid_engine = _get_rapidocr_engine()
-    if rapid_engine is not None:
-        return _ocr_with_rapidocr(rapid_engine, image_paths)
+    # Windows에서는 추가 설치 없이 한국어·영어를 동시에 정확히 인식하는 내장 Windows.Media.Ocr 우선 사용
+    if sys.platform == "win32" and _find_powershell_exe() is not None:
+        win_res = _ocr_with_windows_media(image_paths)
+        if any(v.strip() for v in win_res.values()):
+            return win_res
 
     if _has_tesseract():
         return _ocr_with_tesseract(image_paths)
+
+    rapid_engine = _get_rapidocr_engine()
+    if rapid_engine is not None:
+        return _ocr_with_rapidocr(rapid_engine, image_paths)
 
     if sys.platform == "win32":
         return _ocr_with_windows_media(image_paths)

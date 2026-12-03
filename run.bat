@@ -32,12 +32,17 @@ py -3 -m venv --clear .venv
 if errorlevel 1 goto :venv_fail
 
 :check_deps
-if exist ".venv\.deps_installed" goto :deps_ok
+if not exist ".venv\.deps_installed" goto :install_deps
+if not exist "requirements.txt" goto :deps_ok
+fc /b "requirements.txt" ".venv\.deps_installed" >nul 2>&1
+if not errorlevel 1 goto :deps_ok
+
+:install_deps
 echo [2/4] Installing required packages - first run only, ~30-60s...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>&1
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto :pip_fail
-type nul > ".venv\.deps_installed"
+copy /y "requirements.txt" ".venv\.deps_installed" >nul 2>&1
 goto :start_ollama
 
 :deps_ok
