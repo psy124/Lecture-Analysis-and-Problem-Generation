@@ -169,6 +169,34 @@ class EvaluationReport(BaseModel):
     schema_valid: bool = Field(default=True, description="문항 수/보기 수/스키마 정합성 통과 여부")
 
 
+class UnverifiedRubricScores(BaseModel):
+    """원문 대조 AI 검증 생략 시 미평가(None) 상태를 나타내는 루브릭 점수 스키마."""
+
+    faithfulness: None = Field(default=None, description="원문 충실도 미평가")
+    citation: None = Field(default=None, description="출처 정확성 미평가")
+    mcq_quality: None = Field(default=None, description="객관식 내용 품질 미평가")
+    coverage_and_schema: None = Field(default=None, description="단원 내용 커버리지 미평가")
+
+
+class ProgrammaticEvaluationReport(BaseModel):
+    """로컬 초고속 모드 전용: 자동 확인 항목은 통과 여부만 기록하고 원문 대조 항목은 미평가(None)로 유지하는 리포트."""
+
+    evaluation_mode: Literal["programmatic_only"] = "programmatic_only"
+    passed: None = Field(default=None, description="AI 원문 대조 루브릭 통과 여부 미평가")
+    programmatic_passed: bool = Field(..., description="코드 기반 자동 형식 검사 전체 통과 여부")
+    overall_score: None = Field(default=None, description="AI 루브릭 종합 점수 미평가")
+    scores: UnverifiedRubricScores = Field(default_factory=UnverifiedRubricScores)
+    issues: list[str] = Field(default_factory=list, description="발견된 자동 형식 검사 경고 목록")
+    feedback: str = Field(..., description="자동 형식 검사 요약 및 원문 미평가 안내")
+    schema_valid: bool = Field(..., description="문항 수/보기 형식/스키마 통과 여부")
+    answer_distribution_ok: bool = Field(..., description="정답 번호 분포 균형 통과 여부")
+    citation_tag_ok: bool = Field(..., description="출처 태그([파일명, p.XX]) 표기 통과 여부")
+    explanation_has_distractor_analysis: bool = Field(
+        ..., description="해설 내 오답 선지 배제 근거 포함 여부"
+    )
+    citation_coverage_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
 class StepLogEntry(BaseModel):
     """단계별 실행 관측 로그 엔트리."""
 

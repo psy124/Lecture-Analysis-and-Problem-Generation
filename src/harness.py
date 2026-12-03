@@ -396,6 +396,14 @@ class CheckpointManager:
                         used_model = cand_model
                         break
 
+            raw_best_score = state.get("best_score")
+            parsed_best_score: float | None = (
+                float(raw_best_score)
+                if isinstance(raw_best_score, (int, float))
+                and not isinstance(raw_best_score, bool)
+                and float(raw_best_score) >= 0.0
+                else None
+            )
             updated_at = str(data.get("updated_at") or "")
             entries.append(
                 {
@@ -412,7 +420,7 @@ class CheckpointManager:
                     "num_questions": len(mcqs),
                     "num_choices": len(first_choices) if first_choices else 4,
                     "model": used_model,
-                    "best_score": float(state.get("best_score", 0.0)),
+                    "best_score": parsed_best_score,
                     "stop_reason": str(
                         data.get("stop_reason") or state.get("stop_reason") or ""
                     ),

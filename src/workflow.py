@@ -43,16 +43,18 @@ from src.schemas import (
     GlossaryItem,
     MCQItem,
     MisconceptionItem,
+    ProgrammaticEvaluationReport,
     RubricScores,
     SectionConceptResult,
     SectionSummary,
     StepLogEntry,
     StudyGuideDraft,
+    UnverifiedRubricScores,
 )
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
-_CITATION_TAG_RE = re.compile(r"\[[^\]]+,\s*p\.\s*\d+\]")
+_CITATION_TAG_RE = re.compile(r"\[[^\]]+,\s*p\.\s*\d+(?:\s*[-~]\s*(?:p\.\s*)?\d+)?\]")
 
 NODE_LABELS: dict[str, str] = {
     "ingest_and_preprocess": "1단계: 문서 전처리 및 컨텍스트 전략 분기",
@@ -83,7 +85,7 @@ class WorkflowState(TypedDict, total=False):
     section_concepts: list[dict[str, Any]]
     draft: dict[str, Any]
     best_draft: dict[str, Any]
-    best_score: float
+    best_score: float | None
     best_rank: list[Any]
 
     evaluation: dict[str, Any]
@@ -149,19 +151,29 @@ def _run_coroutine_safely(coro):
         return pool.submit(asyncio.run, coro).result()
 
 
+def _coerce_rank_score(score: Any) -> float:
+    """순위 비교용 점수 정규화: 미평가(None) 또는 비정상 값은 -1.0으로 변환한다."""
+    if score is None or isinstance(score, bool):
+        return -1.0
+    try:
+        return float(score)
+    except (TypeError, ValueError):
+        return -1.0
+
+
 def _compute_draft_rank(
     *,
-    passed: bool,
+    passed: bool | None,
     schema_valid: bool,
     answer_distribution_ok: bool,
-    overall_score: float,
+    overall_score: float | None,
 ) -> tuple[int, int, int, float]:
     """초안 비교용 결정론적 우선순위 튜플 (통과 > 스키마 유효 > 정답 분포 균형 > 종합 점수)."""
     return (
         int(bool(passed)),
         int(bool(schema_valid)),
         int(bool(answer_distribution_ok)),
-        float(overall_score),
+        _coerce_rank_score(overall_score),
     )
 
 
@@ -169,15 +181,20 @@ def _extract_prev_best_rank(state: WorkflowState) -> tuple[int, int, int, float]
     """상태(또는 이전 체크포인트)에서 기존 최고 초안 순위 튜플을 복원한다."""
     raw_rank = state.get("best_rank")
     if isinstance(raw_rank, (list, tuple)) and len(raw_rank) == 4:
-        return (int(raw_rank[0]), int(raw_rank[1]), int(raw_rank[2]), float(raw_rank[3]))
+        return (
+            int(raw_rank[0]),
+            int(raw_rank[1]),
+            int(raw_rank[2]),
+            _coerce_rank_score(raw_rank[3]),
+        )
     history = state.get("evaluation_history") or []
     if history:
         return max(
             _compute_draft_rank(
-                passed=bool(ev.get("passed", False)),
+                passed=ev.get("passed"),
                 schema_valid=bool(ev.get("schema_valid", False)),
                 answer_distribution_ok=bool(ev.get("answer_distribution_ok", False)),
-                overall_score=float(ev.get("overall_score", -1.0)),
+                overall_score=ev.get("overall_score"),
             )
             for ev in history
         )
@@ -190,15 +207,17 @@ def run_programmatic_draft_checks(
     expected_num_questions: int,
     expected_num_choices: int,
 ) -> dict[str, Any]:
-    """Verifier LLM 호출 전 코드 수준에서 스키마·문항수·ID유일성·보기수·정답분포·출처를 결정론적으로 검사한다."""
+    """Verifier LLM 호출 전 코드 수준에서 스키마·문항수·ID유일성·보기수·정답분포·출처 태그를 결정론적으로 검사한다."""
     issues: list[str] = []
     schema_valid = True
     try:
         draft = StudyGuideDraft.model_validate(draft_dict)
     except Exception as exc:
         return {
+            "programmatic_passed": False,
             "schema_valid": False,
             "answer_distribution_ok": False,
+            "citation_tag_ok": False,
             "citation_coverage_ratio": 0.0,
             "explanation_has_distractor_analysis": False,
             "answer_counts": {},
@@ -246,7 +265,7 @@ def run_programmatic_draft_checks(
 
     # 정답 번호 편향 검사
     answer_counts = Counter(mcq.answer_index for mcq in draft.mcqs)
-    answer_distribution_ok = True
+    answer_distribution_ok = bool(draft.mcqs)
     if len(draft.mcqs) >= 4:
         max_share = max(answer_counts.values()) / len(draft.mcqs)
         if max_share > 0.50 or len(answer_counts) < min(3, expected_num_choices):
@@ -255,23 +274,42 @@ def run_programmatic_draft_checks(
                 f"정답 번호 분포 편향 감지(최대 비중 {max_share:.0%}, 분포={dict(answer_counts)})"
             )
 
-    # 출처([파일명, p.XX]) 표기 비율 검사
+    # 출처([파일명, p.XX]) 태그 표기 유무 검사 (원문 페이지 내용과의 실제 일치 여부는 원문 대조 필요)
     total_cit_targets = 0
     matched_cit_targets = 0
     for sec in draft.section_summaries:
-        for bp in sec.bullet_points:
+        valid_sec_citations = any(bool(c.source.strip()) for c in sec.citations)
+        sec_missing = False
+        if sec.bullet_points:
+            for bp in sec.bullet_points:
+                total_cit_targets += 1
+                if _CITATION_TAG_RE.search(bp) or valid_sec_citations:
+                    matched_cit_targets += 1
+                else:
+                    sec_missing = True
+        else:
             total_cit_targets += 1
-            if _CITATION_TAG_RE.search(bp) or sec.citations:
+            if _CITATION_TAG_RE.search(sec.summary_paragraph) or valid_sec_citations:
                 matched_cit_targets += 1
+            else:
+                sec_missing = True
+        if sec_missing:
+            issues.append(
+                f"단원 '{sec.section_title}' 요약에 출처 태그([파일명, p.XX])가 누락됨"
+            )
+
     for mcq in draft.mcqs:
         total_cit_targets += 1
-        if _CITATION_TAG_RE.search(mcq.explanation) and mcq.citation.source:
+        if _CITATION_TAG_RE.search(mcq.explanation) and mcq.citation.source.strip():
             matched_cit_targets += 1
         else:
             issues.append(f"문항 #{mcq.id} 해설에 출처 태그([파일명, p.XX])가 누락됨")
 
+    citation_tag_ok = (total_cit_targets > 0) and (
+        matched_cit_targets == total_cit_targets
+    )
     citation_ratio = (
-        round(matched_cit_targets / total_cit_targets, 3) if total_cit_targets else 1.0
+        round(matched_cit_targets / total_cit_targets, 3) if total_cit_targets else 0.0
     )
 
     # 오답 선지 해설 포함 여부 휴리스틱 검사
@@ -285,9 +323,18 @@ def run_programmatic_draft_checks(
     if not explanation_has_distractor:
         issues.append("일부 객관식 해설에 오답 선지 배제 근거(왜 틀렸는지)가 부족함")
 
+    programmatic_passed = bool(
+        schema_valid
+        and answer_distribution_ok
+        and citation_tag_ok
+        and explanation_has_distractor
+        and not issues
+    )
     return {
+        "programmatic_passed": programmatic_passed,
         "schema_valid": schema_valid,
         "answer_distribution_ok": answer_distribution_ok,
+        "citation_tag_ok": citation_tag_ok,
         "citation_coverage_ratio": citation_ratio,
         "explanation_has_distractor_analysis": explanation_has_distractor,
         "answer_counts": dict(answer_counts),
@@ -395,10 +442,17 @@ class StudyGuideWorkflowRunner:
     ) -> None:
         if self.progress_callback is None:
             return
+        label = (
+            "4단계: 코드 자동 형식 검사 (원문 대조 생략)"
+            if node == "evaluate_quality"
+            and self.config.fast_local_mode
+            and self.config.max_rounds == 0
+            else NODE_LABELS.get(node, node)
+        )
         self.progress_callback(
             {
                 "node": node,
-                "label": NODE_LABELS.get(node, node),
+                "label": label,
                 "phase": phase,
                 "context_strategy": state.get("context_strategy", ""),
                 "round_num": state.get("round_num", 0),
@@ -791,12 +845,17 @@ class StudyGuideWorkflowRunner:
             )
             draft_dict = res.parsed.model_dump()
 
+            prev_best_raw = state.get("best_score", -1.0)
             updated: WorkflowState = {
                 **state,
                 "draft": draft_dict,
                 "resume_draft": {},
                 "best_draft": state.get("best_draft") or draft_dict,
-                "best_score": float(state.get("best_score", -1.0)),
+                "best_score": (
+                    None
+                    if prev_best_raw is None
+                    else float(prev_best_raw)
+                ),
                 "steps": tracker.steps,
                 "input_tokens": tracker.input_tokens,
                 "output_tokens": tracker.output_tokens,
@@ -825,11 +884,17 @@ class StudyGuideWorkflowRunner:
         # --------------------------------------------------------------
         def evaluate_quality(state: WorkflowState) -> WorkflowState:
             route = config.get_route("verify")
+            is_programmatic_only = bool(config.fast_local_mode and config.max_rounds == 0)
+            start_detail = (
+                "(코드 자동 형식 검사 · 원문 대조 생략)"
+                if is_programmatic_only
+                else f"(model={route.model_name}, thinking={route.thinking_level})"
+            )
             self._emit_progress(
                 node="evaluate_quality",
                 phase="start",
                 state=state,
-                detail=f"(model={route.model_name}, thinking={route.thinking_level})",
+                detail=start_detail,
             )
             t0 = time.perf_counter()
             tracker = _budget_from_state(state)
@@ -870,62 +935,82 @@ class StudyGuideWorkflowRunner:
                 expected_num_choices=config.num_choices,
             )
 
-            # 로컬 초고속 모드(max_rounds=0): 추가 AI Verifier 호출 없이 코드 정합성 검사로 즉시 완료
+            # 로컬 초고속 모드(max_rounds=0): AI Verifier 원문 대조 없이 코드 자동 확인 항목만 판정하고 원문 대조 항목은 미평가 처리
             if config.fast_local_mode and config.max_rounds == 0:
-                prog_ok = bool(
-                    prog_checks["schema_valid"] and prog_checks["answer_distribution_ok"]
-                )
-                score_val = 9.0 if prog_ok else 7.0
-                final_report = EvaluationReport(
-                    passed=prog_ok,
-                    overall_score=score_val,
-                    scores=RubricScores(
-                        faithfulness=score_val,
-                        citation=score_val,
-                        mcq_quality=score_val,
-                        coverage_and_schema=score_val,
-                    ),
+                prog_ok = bool(prog_checks["programmatic_passed"])
+                final_report = ProgrammaticEvaluationReport(
+                    passed=None,
+                    programmatic_passed=prog_ok,
+                    overall_score=None,
+                    scores=UnverifiedRubricScores(),
                     issues=list(prog_checks["issues"]),
                     feedback=(
-                        "로컬 초고속 모드: 코드 수준 정합성 검증을 완료했습니다."
+                        "로컬 초고속 모드: 문항 수·보기 형식·정답 분포·출처 태그·오답 해설 등 자동 형식 검사를 통과했습니다. "
+                        "원문 충실도와 출처 정확성 등 원문 대조가 필요한 품질 항목은 미평가 상태입니다."
                         if prog_ok
-                        else "로컬 초고속 모드: 일부 형식 경고가 있으나 즉시 결과를 반환했습니다."
+                        else "로컬 초고속 모드: 일부 자동 형식 검사 경고가 감지되었으나 즉시 결과를 반환했습니다. "
+                        "원문 충실도와 출처 정확성 등 원문 대조가 필요한 품질 항목은 미평가 상태입니다."
                     ),
-                    answer_distribution_ok=prog_checks["answer_distribution_ok"],
                     schema_valid=prog_checks["schema_valid"],
+                    answer_distribution_ok=prog_checks["answer_distribution_ok"],
+                    citation_tag_ok=prog_checks["citation_tag_ok"],
+                    explanation_has_distractor_analysis=prog_checks[
+                        "explanation_has_distractor_analysis"
+                    ],
+                    citation_coverage_ratio=prog_checks["citation_coverage_ratio"],
                 )
                 eval_dict = final_report.model_dump()
                 eval_dict["round_num"] = int(state.get("round_num", 0))
+
+                prev_best_rank = _extract_prev_best_rank(state)
                 current_rank = _compute_draft_rank(
-                    passed=final_report.passed,
+                    passed=None,
                     schema_valid=final_report.schema_valid,
                     answer_distribution_ok=final_report.answer_distribution_ok,
-                    overall_score=final_report.overall_score,
+                    overall_score=None,
                 )
+                prev_raw_score = state.get("best_score")
+                best_score: float | None = (
+                    float(prev_raw_score)
+                    if isinstance(prev_raw_score, (int, float))
+                    and not isinstance(prev_raw_score, bool)
+                    and float(prev_raw_score) >= 0.0
+                    else None
+                )
+                best_draft = state.get("best_draft") or draft_dict
+                best_rank = list(prev_best_rank)
+                if current_rank >= prev_best_rank:
+                    best_rank = list(current_rank)
+                    best_draft = draft_dict
+
                 history = list(state.get("evaluation_history", []))
                 history.append(eval_dict)
-                stop_reason = "passed_rubric" if prog_ok else "max_rounds_reached"
+                stop_reason = (
+                    "programmatic_check_passed"
+                    if prog_ok
+                    else "programmatic_check_warning"
+                )
                 updated = {
                     **state,
                     "draft": draft_dict,
                     "resume_draft": {},
-                    "best_draft": draft_dict,
-                    "best_score": final_report.overall_score,
-                    "best_rank": list(current_rank),
+                    "best_draft": best_draft,
+                    "best_score": best_score,
+                    "best_rank": best_rank,
                     "evaluation": eval_dict,
                     "evaluation_history": history,
                     "stop_reason": stop_reason,
                     "budget_interrupted_node": "",
                 }
                 detail = (
-                    f"로컬 초고속 검증 완료 (코드 정합성={'통과' if prog_ok else '경고'})"
+                    f"로컬 초고속 자동 검사 완료 (자동 검사={'통과' if prog_ok else '경고'}, 원문 대조=미평가)"
                 )
                 updated = _record_and_checkpoint(
                     updated,
                     node_name="evaluate_quality",
                     latency_sec=time.perf_counter() - t0,
                     model="programmatic-check",
-                    passed=final_report.passed,
+                    passed=None,
                     detail=detail,
                 )
                 self._emit_progress(
@@ -967,6 +1052,7 @@ class StudyGuideWorkflowRunner:
                 report.passed
                 and prog_checks["schema_valid"]
                 and prog_checks["answer_distribution_ok"]
+                and prog_checks["citation_tag_ok"]
                 and report.overall_score >= config.pass_score_threshold
             )
             merged_issues = list(dict.fromkeys(list(report.issues) + list(prog_checks["issues"])))
@@ -979,6 +1065,13 @@ class StudyGuideWorkflowRunner:
                 }
             )
             eval_dict = final_report.model_dump()
+            eval_dict["evaluation_mode"] = "llm_verifier"
+            eval_dict["programmatic_passed"] = bool(prog_checks["programmatic_passed"])
+            eval_dict["citation_tag_ok"] = bool(prog_checks["citation_tag_ok"])
+            eval_dict["explanation_has_distractor_analysis"] = bool(
+                prog_checks["explanation_has_distractor_analysis"]
+            )
+            eval_dict["citation_coverage_ratio"] = float(prog_checks["citation_coverage_ratio"])
             eval_dict["round_num"] = int(state.get("round_num", 0))
 
             # 현재까지의 최선 결과 갱신 (통과 > 스키마 유효 > 정답 분포 > 점수 순위 비교)
@@ -989,7 +1082,7 @@ class StudyGuideWorkflowRunner:
                 answer_distribution_ok=final_report.answer_distribution_ok,
                 overall_score=final_report.overall_score,
             )
-            best_score = float(state.get("best_score", -1.0))
+            best_score = _coerce_rank_score(state.get("best_score"))
             best_draft = state.get("best_draft") or draft_dict
             best_rank = list(prev_best_rank)
             if current_rank >= prev_best_rank:
@@ -1187,9 +1280,15 @@ class StudyGuideWorkflowRunner:
             )
 
             stop_reason = state.get("stop_reason") or ""
+            eval_info = state.get("evaluation") or {}
             if not stop_reason:
-                eval_info = state.get("evaluation") or {}
-                if eval_info.get("passed"):
+                if eval_info.get("evaluation_mode") == "programmatic_only":
+                    stop_reason = (
+                        "programmatic_check_passed"
+                        if eval_info.get("programmatic_passed")
+                        else "programmatic_check_warning"
+                    )
+                elif eval_info.get("passed"):
                     stop_reason = "passed_rubric"
                 else:
                     exceeded, budget_reason = _budget_from_state(state).check_exceeded()
@@ -1210,11 +1309,18 @@ class StudyGuideWorkflowRunner:
                 "budget_interrupted_node": interrupted_node,
             }
             detail = f"UTF-8 TXT 저장 완료: {out_path.name} (stop_reason={stop_reason})"
+            logged_passed: bool | None = (
+                None
+                if not eval_info
+                or eval_info.get("evaluation_mode") == "programmatic_only"
+                or eval_info.get("passed") is None
+                else bool(eval_info.get("passed"))
+            )
             updated = _record_and_checkpoint(
                 updated,
                 node_name="export_txt",
                 latency_sec=time.perf_counter() - t0,
-                passed=bool((state.get("evaluation") or {}).get("passed", False)),
+                passed=logged_passed,
                 detail=detail,
                 status="completed",
             )

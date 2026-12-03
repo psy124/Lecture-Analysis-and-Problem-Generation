@@ -77,6 +77,8 @@ NODE_PROGRESS_MAP: dict[str, float] = {
 
 STOP_REASON_LABELS: dict[str, str] = {
     "passed_rubric": "루브릭 검증 통과 (정상 완료)",
+    "programmatic_check_passed": "자동 형식 검사 통과 (원문 대조 미평가)",
+    "programmatic_check_warning": "자동 형식 검사 경고 (원문 대조 미평가 — 즉시 반환)",
     "max_rounds_reached": "최대 개선 라운드 도달 (Hard Stop — 최선 결과 반환)",
     "budget_tokens_exceeded": "최대 토큰 예산 한도 도달 (Graceful Degradation)",
     "budget_cost_exceeded": "최대 비용(USD) 예산 한도 도달 (Graceful Degradation)",
@@ -703,10 +705,55 @@ def _render_tab_txt_export(result: dict[str, Any]) -> None:
     )
 
 
+def _format_score_cell(value: Any, *, suffix: str = "") -> str:
+    """유효한 루브릭 점수는 소수점 둘째 자리 문자열로, 미평가(None/음수)는 '미평가'로 포맷한다."""
+    if value is None or isinstance(value, bool):
+        return "미평가"
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "미평가"
+    if num < 0.0:
+        return "미평가"
+    return f"{num:.2f}{suffix}"
+
+
 def _render_tab_logs_and_quality(result: dict[str, Any]) -> None:
-    """탭 4 — 실행 로그 & 품질 리포트 (latency, 토큰/비용, Verifier 라운드별 점수/피드백, stop_reason)."""
+    """탭 4 — 실행 로그 & 품질 리포트 (자동 확인 통과 여부, Verifier 루브릭 점수/미평가, latency, 토큰/비용)."""
     stop_reason = result.get("stop_reason", "")
     stop_desc = STOP_REASON_LABELS.get(stop_reason, stop_reason or "미기록")
+    eval_history = result.get("evaluation_history", [])
+    step_logs = result.get("step_logs", [])
+
+    programmatic_rounds = {
+        int(log.get("round_num", 0))
+        for log in step_logs
+        if isinstance(log, dict)
+        and log.get("step_name") == "evaluate_quality"
+        and log.get("model") == "programmatic-check"
+    }
+
+    def _is_programmatic_only_entry(ev: dict[str, Any]) -> bool:
+        if ev.get("evaluation_mode") == "programmatic_only":
+            return True
+        if ev.get("overall_score") is None:
+            return True
+        sc_map = ev.get("scores") or {}
+        if any(
+            sc_map.get(key) is None
+            for key in ("faithfulness", "citation", "mcq_quality", "coverage_and_schema")
+        ):
+            return True
+        return int(ev.get("round_num", 0)) in programmatic_rounds
+
+    all_programmatic_only = bool(eval_history) and all(
+        _is_programmatic_only_entry(ev) for ev in eval_history
+    )
+    best_score_text = (
+        "미평가"
+        if all_programmatic_only
+        else _format_score_cell(result.get("best_score"), suffix=" / 10")
+    )
 
     top_cols = st.columns(4)
     top_cols[0].metric("종료 사유 (stop_reason)", stop_reason or "-")
@@ -718,35 +765,117 @@ def _render_tab_logs_and_quality(result: dict[str, Any]) -> None:
         "총 추정 비용 (USD)",
         f"${float(result.get('estimated_cost_usd', 0.0)):.5f}",
     )
-    top_cols[3].metric("최고 루브릭 점수", f"{float(result.get('best_score', 0.0)):.2f} / 10")
+    top_cols[3].metric("최고 루브릭 점수", best_score_text)
     st.caption(f"종료 상세: {stop_desc} | JSONL 로그: `{result.get('log_path', '-')}`")
 
-    st.subheader("Verifier 라운드별 품질 점수 및 피드백")
-    eval_history = result.get("evaluation_history", [])
+    st.subheader("품질 검증 결과 및 피드백")
     if eval_history:
-        score_rows = []
-        for ev in eval_history:
-            sc = ev.get("scores", {})
-            score_rows.append(
-                {
-                    "라운드": ev.get("round_num", 0),
-                    "통과 여부": "PASS" if ev.get("passed") else "RETRY",
-                    "종합 점수": ev.get("overall_score", 0.0),
-                    "Faithfulness": sc.get("faithfulness", 0.0),
-                    "Citation": sc.get("citation", 0.0),
-                    "객관식 품질": sc.get("mcq_quality", 0.0),
-                    "Coverage & Schema": sc.get("coverage_and_schema", 0.0),
-                    "정답 분포 균형": "OK" if ev.get("answer_distribution_ok") else "편향",
-                }
+        if any(_is_programmatic_only_entry(ev) for ev in eval_history):
+            st.caption(
+                "로컬 초고속 모드는 AI 원문 대조를 생략하므로 자동으로 확인한 형식 항목만 통과 여부를 표시하고, "
+                "원문 대조가 필요한 품질 항목은 '미평가'로 표시합니다."
             )
-        st.table(score_rows)
+
+        auto_check_rows = []
+        rubric_rows = []
+        parsed_entries: list[tuple[dict[str, Any], bool, bool]] = []
 
         for ev in eval_history:
-            with st.expander(
-                f"Round {ev.get('round_num', 0)} 상세 피드백 (점수: {ev.get('overall_score', 0.0):.2f})",
-                expanded=not ev.get("passed", False),
-            ):
-                st.write(f"**수정 피드백:** {ev.get('feedback', '-')}")
+            is_prog_only = _is_programmatic_only_entry(ev)
+            issues = list(ev.get("issues") or [])
+            schema_ok = bool(ev.get("schema_valid", True))
+            dist_ok = bool(ev.get("answer_distribution_ok", True))
+            cit_tag_ok = (
+                bool(ev["citation_tag_ok"])
+                if "citation_tag_ok" in ev
+                else (
+                    not any("출처" in str(iss) for iss in issues)
+                    and float(ev.get("citation_coverage_ratio", 1.0)) >= 1.0
+                )
+            )
+            distractor_ok = (
+                bool(ev["explanation_has_distractor_analysis"])
+                if "explanation_has_distractor_analysis" in ev
+                else not any("오답 선지 배제 근거" in str(iss) for iss in issues)
+            )
+            prog_passed = (
+                bool(ev["programmatic_passed"])
+                if "programmatic_passed" in ev
+                else bool(
+                    schema_ok and dist_ok and cit_tag_ok and distractor_ok and not issues
+                )
+            )
+            parsed_entries.append((ev, is_prog_only, prog_passed))
+
+            auto_check_rows.append(
+                {
+                    "라운드": int(ev.get("round_num", 0)),
+                    "자동 검사 종합": "통과" if prog_passed else "경고",
+                    "문항·보기 형식": "통과" if schema_ok else "미통과",
+                    "정답 번호 분포": "통과" if dist_ok else "편향",
+                    "출처 태그 표기": "통과" if cit_tag_ok else "누락",
+                    "오답 해설 포함": "통과" if distractor_ok else "부족",
+                }
+            )
+
+            sc = ev.get("scores") or {}
+            rubric_rows.append(
+                {
+                    "라운드": int(ev.get("round_num", 0)),
+                    "루브릭 판정": (
+                        "미평가"
+                        if is_prog_only or ev.get("passed") is None
+                        else ("통과" if ev.get("passed") else "미통과")
+                    ),
+                    "종합 점수": (
+                        "미평가"
+                        if is_prog_only
+                        else _format_score_cell(ev.get("overall_score"))
+                    ),
+                    "원문 충실도": (
+                        "미평가"
+                        if is_prog_only
+                        else _format_score_cell(sc.get("faithfulness"))
+                    ),
+                    "출처 정확성": (
+                        "미평가"
+                        if is_prog_only
+                        else _format_score_cell(sc.get("citation"))
+                    ),
+                    "객관식 품질": (
+                        "미평가"
+                        if is_prog_only
+                        else _format_score_cell(sc.get("mcq_quality"))
+                    ),
+                    "단원 커버리지": (
+                        "미평가"
+                        if is_prog_only
+                        else _format_score_cell(sc.get("coverage_and_schema"))
+                    ),
+                }
+            )
+
+        st.markdown("**자동 확인 항목 (코드 정합성 검사)**")
+        st.table(auto_check_rows)
+        st.markdown("**원문 대조 품질 항목 (독립 Verifier 루브릭)**")
+        st.table(rubric_rows)
+
+        for ev, is_prog_only, prog_passed in parsed_entries:
+            if is_prog_only:
+                exp_status = (
+                    "자동 검사 통과 · 원문 미평가"
+                    if prog_passed
+                    else "자동 검사 경고 · 원문 미평가"
+                )
+                exp_label = f"Round {ev.get('round_num', 0)} 상세 결과 ({exp_status})"
+                exp_expanded = not prog_passed
+            else:
+                exp_score = _format_score_cell(ev.get("overall_score"))
+                exp_label = f"Round {ev.get('round_num', 0)} 상세 피드백 (점수: {exp_score})"
+                exp_expanded = not bool(ev.get("passed", False))
+
+            with st.expander(exp_label, expanded=exp_expanded):
+                st.write(f"**검증 요약:** {ev.get('feedback', '-')}")
                 issues = ev.get("issues", [])
                 if issues:
                     st.write("**발견된 이슈:**")

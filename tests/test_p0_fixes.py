@@ -1132,4 +1132,145 @@ def test_local_fast_mode_timeout_and_context_compaction(tmp_path: Path) -> None:
     assert "생략" in step_by_name["extract_key_concepts"]["detail"]
     assert step_by_name["evaluate_quality"]["model"] == "programmatic-check"
     assert len(res["evaluation_history"]) == 1
-    assert res["stop_reason"] in ("passed_rubric", "max_rounds_reached")
+    assert res["stop_reason"] in (
+        "programmatic_check_passed",
+        "programmatic_check_warning",
+    )
+    assert res["best_score"] is None
+    assert res["evaluation"]["overall_score"] is None
+    assert all(v is None for v in res["evaluation"]["scores"].values())
+
+
+def test_local_fast_mode_never_fabricates_scores_and_flags_missing_citation_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """로컬 초고속 모드는 원문 대조 항목을 미평가(None/'미평가')로 두고, 출처 태그 누락 시 통과로 표시하지 않는다."""
+    md_path = save_uploaded_input(
+        "fast_local_eval_honesty",
+        "lecture.md",
+        b"# Ch1\nProcess vs Thread.\n# Ch2\nCPU Scheduling.",
+    )
+    cfg = PipelineConfig(
+        mock_mode=True,
+        fast_local_mode=True,
+        max_rounds=0,
+        num_questions=4,
+        num_choices=4,
+    )
+
+    # 1) 모든 자동 검사 항목(문항 수, 보기 형식, 정답 분포, 출처 태그, 오답 해설) 통과 시:
+    #    자동 검사만 통과로 기록되고, 원문 충실도·출처 정확성 등 루브릭 점수는 모두 None('미평가')이어야 함
+    clean_draft = _make_draft(overview="CLEAN_FAST_DRAFT", answer_indices=[1, 2, 3, 4])
+    runner_ok = StudyGuideWorkflowRunner(
+        config=cfg,
+        api_key="",
+        checkpoint_manager=CheckpointManager(checkpoints_dir=tmp_path),
+    )
+    monkeypatch.setattr(
+        runner_ok.client,
+        "generate_structured",
+        lambda **_: LLMCallResult(
+            parsed=clean_draft,
+            model="qwen2.5:7b",
+            input_tokens=50,
+            output_tokens=100,
+            latency_sec=0.01,
+        ),
+    )
+    res_ok = runner_ok.run(
+        lecture_title="초고속 정상 초안",
+        input_files=[md_path],
+        run_id="run_20261203_130000_fastok",
+    )
+    ev_ok = res_ok["evaluation"]
+    assert ev_ok["evaluation_mode"] == "programmatic_only"
+    assert ev_ok["programmatic_passed"] is True
+    assert ev_ok["passed"] is None
+    assert ev_ok["overall_score"] is None
+    assert ev_ok["scores"] == {
+        "faithfulness": None,
+        "citation": None,
+        "mcq_quality": None,
+        "coverage_and_schema": None,
+    }
+    assert res_ok["best_score"] is None
+    assert res_ok["stop_reason"] == "programmatic_check_passed"
+
+    # 히스토리 조회 시 best_score=None 이어도 예외 없이 조회됨
+    hist = CheckpointManager(checkpoints_dir=tmp_path).list_history()
+    assert len(hist) == 1
+    assert hist[0]["best_score"] is None
+
+    # 2) 문항 수·보기 형식·정답 분포는 정상이지만 출처 태그([파일명, p.XX])가 누락된 경우:
+    #    절대 '통과'나 '출처 9점'으로 표시되면 안 되며, 자동 검사 '경고' 및 출처 정확성 '미평가'로 기록되어야 함
+    missing_cit_draft = _make_draft(
+        overview="MISSING_CITATION_DRAFT", answer_indices=[1, 2, 3, 4]
+    )
+    missing_cit_draft.mcqs[0].explanation = (
+        "정답은 1번이며 나머지 선지는 오답이다 (출처 태그 없음)."
+    )
+    runner_warn = StudyGuideWorkflowRunner(
+        config=cfg,
+        api_key="",
+        checkpoint_manager=CheckpointManager(checkpoints_dir=tmp_path),
+    )
+    monkeypatch.setattr(
+        runner_warn.client,
+        "generate_structured",
+        lambda **_: LLMCallResult(
+            parsed=missing_cit_draft,
+            model="qwen2.5:7b",
+            input_tokens=50,
+            output_tokens=100,
+            latency_sec=0.01,
+        ),
+    )
+    res_warn = runner_warn.run(
+        lecture_title="초고속 출처누락 초안",
+        input_files=[md_path],
+        run_id="run_20261203_130100_fastwarn",
+    )
+    ev_warn = res_warn["evaluation"]
+    assert ev_warn["schema_valid"] is True
+    assert ev_warn["answer_distribution_ok"] is True
+    assert ev_warn["citation_tag_ok"] is False
+    assert ev_warn["programmatic_passed"] is False
+    assert ev_warn["passed"] is None
+    assert ev_warn["overall_score"] is None
+    assert ev_warn["scores"]["citation"] is None
+    assert res_warn["stop_reason"] == "programmatic_check_warning"
+    assert any("출처 태그" in iss for iss in ev_warn["issues"])
+    eval_log = next(
+        log for log in res_warn["step_logs"] if log["step_name"] == "evaluate_quality"
+    )
+    assert "자동 검사=경고" in eval_log["detail"]
+    assert "원문 대조=미평가" in eval_log["detail"]
+
+    # 3) Streamlit UI 렌더링 검증: 자동 확인 항목 통과/경고 분리 표시 및 원문 대조 항목 '미평가' 표시
+    at = AppTest.from_file(str(PROJECT_ROOT / "app.py"))
+    at.session_state["last_result"] = res_ok
+    at.run(timeout=15)
+    assert not at.exception
+
+    best_metric = next(m for m in at.metric if m.label == "최고 루브릭 점수")
+    assert best_metric.value == "미평가"
+
+    # at.table[0]=핵심 용어, at.table[1]=자동 확인 항목, at.table[2]=원문 대조 품질 항목
+    auto_df_ok = at.table[1].value
+    rubric_df_ok = at.table[2].value
+    assert auto_df_ok.loc[0, "자동 검사 종합"] == "통과"
+    assert auto_df_ok.loc[0, "출처 태그 표기"] == "통과"
+    for col in ("루브릭 판정", "종합 점수", "원문 충실도", "출처 정확성", "객관식 품질", "단원 커버리지"):
+        assert rubric_df_ok.loc[0, col] == "미평가"
+
+    # 출처 태그 누락 결과 렌더링 시: 자동 검사 종합='경고', 출처 태그 표기='누락', 출처 정확성='미평가'
+    at.session_state["last_result"] = res_warn
+    at.run(timeout=15)
+    assert not at.exception
+
+    auto_df_warn = at.table[1].value
+    rubric_df_warn = at.table[2].value
+    assert auto_df_warn.loc[0, "자동 검사 종합"] == "경고"
+    assert auto_df_warn.loc[0, "출처 태그 표기"] == "누락"
+    assert rubric_df_warn.loc[0, "출처 정확성"] == "미평가"
+    assert rubric_df_warn.loc[0, "원문 충실도"] == "미평가"
