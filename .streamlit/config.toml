@@ -5,3 +5,4 @@ gatherUsageStats = false
 headless = false
 port = 8501
 maxUploadSize = 50
+showEmailPrompt = false

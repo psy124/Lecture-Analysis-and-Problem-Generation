@@ -9,6 +9,12 @@ if exist ".venv\Scripts\python.exe" (
     goto :done
 )
 
+if exist "runtime\python\python.exe" (
+    "runtime\python\python.exe" scripts\build_release.py %*
+    if errorlevel 1 goto :fail
+    goto :done
+)
+
 where python >nul 2>&1
 if not errorlevel 1 (
     python scripts\build_release.py %*

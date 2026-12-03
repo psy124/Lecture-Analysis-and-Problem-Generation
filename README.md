@@ -30,7 +30,7 @@
 | **LLM SDK & 로컬 AI** | `google-genai`, `openai`, `anthropic`, Ollama | 멀티 제공사 구조화 출력(`response_schema` / `parse` / Forced Tool Use), 로컬 Ollama 자동 기동 및 모델 자동 Pull |
 | **문서 파싱 & OCR** | PyMuPDF (`fitz`), `pypdf`, Pillow, Windows OCR / `pytesseract` / `rapidocr-onnxruntime` | PDF 텍스트·임베디드 다이어그램 추출, 스캔 슬라이드 다중 OCR 폴백 |
 | **한국어 NLP & 검색** | `kiwipiepy`, `rank-bm25`, NumPy, `sentence-transformers` (선택) | 한국어 문장 분리·명사 추출, BM25 + Dense 임베딩(`KURE-v1`/`bge-m3`) Hybrid RAG 및 RRF 결합 |
-| **테스트 & 배포** | `pytest`, `scripts/build_release.py`, `run.bat` / `run.sh` | 65개 단위·통합·UI(`AppTest`) 테스트, 경량 Ollama(CPU+Vulkan) 동봉 포터블 ZIP 패키징 및 SHA-256 검증 |
+| **테스트 & 배포** | `pytest`, `scripts/build_release.py`, `run.bat` / `run.sh` | 단위·통합·UI(`AppTest`) 테스트, 포터블 Python(필수 패키지 사전 포함) + 경량 Ollama(CPU+Vulkan) 동봉 포터블 ZIP 패키징 및 SHA-256 검증 |
 
 ### 프로젝트 구조
 ```text
@@ -41,7 +41,7 @@
 ├── requirements.txt         # 기본 필수 패키지
 ├── requirements-full.txt    # 선택형 Dense 임베딩 및 RapidOCR 패키지
 ├── scripts/
-│   └── build_release.py     # 클린 포터블 ZIP 생성기 (경량 Ollama 동봉 및 무결성 검증)
+│   └── build_release.py     # 클린 포터블 ZIP 생성기 (포터블 Python + 경량 Ollama 동봉 및 무결성 검증)
 ├── src/
 │   ├── config.py            # 전역 설정, 멀티 제공사 모델 라우팅, 보안/예산 가드레일
 │   ├── preprocess.py        # PDF/이미지/텍스트 파싱, NFC 정규화, Kiwi 문장 분리
@@ -54,7 +54,7 @@
 │   ├── workflow.py          # LangGraph 6단계 워크플로우 및 Verifier 개선 루프
 │   ├── harness.py           # 예산 가드레일, 체크포인트, 경로 화이트리스트, JSONL 로거
 │   └── exporter.py          # UTF-8 학습지 `.txt` 포맷터
-└── tests/                   # 파이프라인, 로컬 서버, UI, 배포본 무결성 테스트 (65 tests)
+└── tests/                   # 파이프라인, 로컬 서버, UI, 배포본 무결성 테스트 (67 tests)
 ```
 
 ---
@@ -62,10 +62,11 @@
 ## 3. 실행 방법
 
 ### 사전 준비
-- **Python 3.10 이상** 설치
-- **로컬 무료 AI(Ollama) 사용 시**:
-  - **Windows 포터블 배포본**: 경량 Ollama 런타임(CPU + Vulkan, `runtime/ollama/`)이 기본 동봉되어 별도 설치 없이 바로 로컬 AI 모드를 사용할 수 있습니다.
-  - **직접 클론 / macOS·Linux**: [Ollama](https://ollama.com) 설치 권장 (설치 후 모델이 없으면 첫 실행 시 `qwen2.5:7b` 자동 다운로드)
+- **Windows 포터블 배포본(`dist/Lecture-Study-Guide-Generator-portable.zip`) 사용 시 (권장)**:
+  - **Python 설치 불필요**: 독립 포터블 Python 런타임과 필수 패키지(`runtime/python/`), 경량 Ollama 런타임(CPU + Vulkan, `runtime/ollama/`)이 모두 동봉되어 있어 **압축 해제 후 `run.bat` 더블클릭만으로 즉시 실행**됩니다.
+- **Git 저장소 직접 클론 / macOS·Linux 사용 시**:
+  - **Python 3.10 이상** 설치
+  - 로컬 무료 AI 사용 시 [Ollama](https://ollama.com) 설치 권장 (설치 후 모델이 없으면 첫 실행 시 `qwen2.5:7b` 자동 다운로드)
 - **macOS / Linux 스캔 슬라이드 한글 OCR (선택)**:
   - macOS: `brew install tesseract tesseract-lang`
   - Ubuntu / Debian: `sudo apt-get install -y tesseract-ocr tesseract-ocr-kor`
@@ -75,7 +76,8 @@
 ```bat
 run.bat
 ```
-- 폴더 안의 `run.bat`을 **더블클릭**하면 최초 1회 가상환경(`.venv`) 생성 → 필수 패키지 설치 → 로컬/동봉 Ollama 확인 및 실행 → 브라우저(`http://localhost:8501`) 자동 열기까지 한 번에 처리됩니다.
+- 폴더 안의 `run.bat`을 **더블클릭**하면 동봉된 포터블 Python 런타임(`runtime\python\`)을 우선 사용하여 별도의 Python 설치·패키지 설치 대기 없이 즉시 로컬/동봉 Ollama 확인 → 브라우저(`http://localhost:8501`) 자동 열기까지 한 번에 처리됩니다.
+- 포터블 Python이 없는 Git 클론 환경에서는 자동으로 `.venv` 가상환경 생성 및 필수 패키지 설치로 폴백합니다.
 
 **macOS / Linux**
 ```bash
@@ -114,9 +116,12 @@ streamlit run app.py
 .venv\Scripts\python.exe -m pytest -v
 
 # 다른 PC 전달용 포터블 ZIP 배포본 생성 (.env / .venv / 개인 작업 파일 자동 제외)
-# 기본값으로 Windows용 경량 Ollama 런타임(CPU + Vulkan) 동봉
-.venv\Scripts\python.exe scripts\build_release.py
-# 옵션: --ollama-bundle lite(기본값) | cuda12 | full | none
+# 기본값으로 포터블 Python + 필수 패키지(full) 및 경량 Ollama(CPU + Vulkan) 동봉
+build_release.bat
+# 또는 세부 옵션 지정:
+.venv\Scripts\python.exe scripts\build_release.py --python-bundle full --ollama-bundle lite
+# Python 번들 옵션: full(기본값: Python+패키지 사전 포함, 오프라인 즉시 실행) | lite(Python+pip만 동봉) | none(미포함)
+# Ollama 번들 옵션: lite(기본값: CPU+Vulkan) | cuda12 | full | none
 ```
 
 ---
@@ -216,6 +221,6 @@ flowchart TD
 ### 자동화 테스트 검증 결과
 ```text
 $ .venv\Scripts\python.exe -m pytest -v
-============================= 65 passed in 39.47s =============================
+============================= 67 passed in 31.54s =============================
 ```
 - 문서 전처리·혼합 이미지 PDF OCR, Hybrid RAG 분기, 멀티 제공사 Structured Output, 로컬/동봉 Ollama 자동 기동 및 모델 자동 Pull, 체크포인트 재개, 보안 가드레일(SSRF·경로 화이트리스트), 포터블 배포 ZIP 무결성 테스트 전 항목 통과
