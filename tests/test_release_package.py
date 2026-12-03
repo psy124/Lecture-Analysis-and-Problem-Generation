@@ -81,3 +81,83 @@ def test_build_release_excludes_secrets_caches_and_runtime_workspace(tmp_path: P
     assert list((root / "workspace" / "inputs").iterdir()) == [
         root / "workspace" / "inputs" / ".gitkeep"
     ]
+
+
+def _stage_minimal_repo(dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    for fname in ("app.py", "run.bat", "run.sh", "requirements.txt", ".env.example", "README.md"):
+        shutil.copy2(PROJECT_ROOT / fname, dest / fname)
+    for dname in (".streamlit", "src", "scripts"):
+        shutil.copytree(PROJECT_ROOT / dname, dest / dname)
+    return dest
+
+
+def _create_fake_ollama_dir(dest: Path) -> Path:
+    (dest / "lib" / "ollama" / "vulkan").mkdir(parents=True)
+    (dest / "lib" / "ollama" / "cuda_v12").mkdir(parents=True)
+    (dest / "lib" / "ollama" / "cuda_v13").mkdir(parents=True)
+    (dest / "lib" / "ollama" / "rocm_v7_1").mkdir(parents=True)
+
+    (dest / "ollama.exe").write_bytes(b"MZ-fake-ollama-cli")
+    (dest / "ollama app.exe").write_bytes(b"MZ-fake-gui-app")
+    (dest / "unins000.exe").write_bytes(b"MZ-fake-uninstaller")
+    (dest / "lib" / "Ollama.lnk").write_bytes(b"fake-shortcut")
+    (dest / "lib" / "ollama" / "ggml-cpu-x64.dll").write_bytes(b"cpu-dll")
+    (dest / "lib" / "ollama" / "libllama.dll").write_bytes(b"llama-dll")
+    (dest / "lib" / "ollama" / "vulkan" / "ggml-vulkan.dll").write_bytes(b"vulkan-dll")
+    (dest / "lib" / "ollama" / "cuda_v12" / "ggml-cuda.dll").write_bytes(b"cuda12-dll")
+    (dest / "lib" / "ollama" / "cuda_v13" / "ggml-cuda.dll").write_bytes(b"cuda13-dll")
+    (dest / "lib" / "ollama" / "rocm_v7_1" / "ggml-hip.dll").write_bytes(b"rocm-dll")
+    return dest
+
+
+def test_build_release_bundles_lite_ollama_runtime_only(tmp_path: Path) -> None:
+    """lite 모드는 CPU+Vulkan Ollama 런타임만 동봉하고 CUDA/ROCm/GUI/언인스톨러/바로가기는 제외한다."""
+    staged_src = _stage_minimal_repo(tmp_path / "repo")
+    fake_ollama = _create_fake_ollama_dir(tmp_path / "fake_ollama")
+
+    lite_zip = tmp_path / "out" / "release-lite.zip"
+    res = build_release_package(
+        source_root=staged_src,
+        output_zip=lite_zip,
+        include_tests=False,
+        ollama_bundle="lite",
+        ollama_dir=fake_ollama,
+    )
+
+    assert res.ollama_bundle == "lite"
+    assert res.ollama_file_count == 4  # ollama.exe + 2 cpu/llama dlls + 1 vulkan dll
+    assert verify_release_zip(lite_zip, expect_ollama=True) == res.file_count
+
+    with zipfile.ZipFile(lite_zip, "r") as zf:
+        names = set(zf.namelist())
+        prefix = f"{DEFAULT_ARCHIVE_ROOT_NAME}/runtime/ollama"
+        assert f"{prefix}/ollama.exe" in names
+        assert f"{prefix}/lib/ollama/ggml-cpu-x64.dll" in names
+        assert f"{prefix}/lib/ollama/libllama.dll" in names
+        assert f"{prefix}/lib/ollama/vulkan/ggml-vulkan.dll" in names
+
+        # 대용량 GPU 백엔드 및 불필요 파일 제외 확인
+        joined = "\n".join(names)
+        assert "cuda_v12" not in joined
+        assert "cuda_v13" not in joined
+        assert "rocm_v7_1" not in joined
+        assert "ollama app.exe" not in joined
+        assert "unins000" not in joined
+        assert ".lnk" not in joined
+
+    # cuda12 모드는 cuda_v12만 추가 포함하고 cuda_v13/rocm은 제외
+    cuda_zip = tmp_path / "out" / "release-cuda12.zip"
+    cuda_res = build_release_package(
+        source_root=staged_src,
+        output_zip=cuda_zip,
+        include_tests=False,
+        ollama_bundle="cuda12",
+        ollama_dir=fake_ollama,
+    )
+    assert cuda_res.ollama_file_count == 5
+    with zipfile.ZipFile(cuda_zip, "r") as zf:
+        joined_cuda = "\n".join(zf.namelist())
+        assert "cuda_v12/ggml-cuda.dll" in joined_cuda
+        assert "cuda_v13" not in joined_cuda
+        assert "rocm_v7_1" not in joined_cuda

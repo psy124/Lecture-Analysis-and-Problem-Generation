@@ -8,7 +8,7 @@
 
 ## 가장 쉬운 실행 방법 (더블클릭 1번)
 
-> **사전 준비**: 실행할 PC에 **Python 3.10 이상**이 설치되어 있어야 합니다. (로컬 무료 AI 모드를 쓰려면 [Ollama](https://ollama.com) 설치 권장)
+> **사전 준비**: 실행할 PC에 **Python 3.10 이상**이 설치되어 있어야 합니다. (Windows 포터블 배포본에는 경량 Ollama 런타임이 기본 동봉되어 별도 설치 없이 바로 로컬 AI 모드를 사용할 수 있습니다. macOS/Linux는 [Ollama](https://ollama.com) 설치 권장)
 
 ### Windows 사용자
 압축을 푼 뒤 폴더 안의 **`run.bat`** 파일을 **더블클릭**하면 끝입니다!
@@ -59,7 +59,8 @@
   .venv\Scripts\python.exe -m pytest -v
   ```
 - **다른 PC 전달용 클린 포터블 배포본(`.zip`) 생성**:
-  `build_release.bat` 더블클릭 또는 아래 명령을 실행하면 API 키(`.env`), `.venv`, 개인 작업 파일(`workspace/*`)이 모두 제외된 배포용 압축 파일(`dist/Lecture-Study-Guide-Generator-portable.zip`)과 SHA-256 체크섬이 자동 생성·검증됩니다.
+  `build_release.bat` 더블클릭 또는 아래 명령을 실행하면 API 키(`.env`), `.venv`, 개인 작업 파일(`workspace/*`)이 모두 제외되고 **Windows용 경량 Ollama 런타임(CPU + Vulkan, `runtime/ollama/`)이 동봉된** 배포용 압축 파일(`dist/Lecture-Study-Guide-Generator-portable.zip`)과 SHA-256 체크섬이 자동 생성·검증됩니다. (로컬 모델 `qwen2.5:7b`는 첫 실행 시 자동 다운로드)
   ```powershell
   .venv\Scripts\python.exe scripts\build_release.py
+  # 옵션: --ollama-bundle lite(기본값) | cuda12 | full | none
   ```

@@ -4,6 +4,7 @@
 - 로컬 .env(API 키), .venv, .git, __pycache__, 사용자 업로드 PDF/체크포인트/출력물/로그 완벽 제외
 - workspace/{inputs,outputs,checkpoints,logs}/.gitkeep 빈 디렉터리 구조 보존
 - Windows 배치 파일(*.bat) CRLF(\r\n) 정규화 및 Unix 셸 스크립트(*.sh) LF(\n) + 0755 실행 권한 부여
+- 선택적 포터블 Ollama 런타임 동봉 (기본 CLI 모드: lite = CPU + Vulkan 경량 런타임)
 - 생성 직후 아카이브 무결성·민감정보 유출 여부 자동 검증 및 SHA-256 체크섬 파일 생성
 """
 
@@ -11,14 +12,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import shutil
 import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ARCHIVE_ROOT_NAME = "Lecture-Study-Guide-Generator"
 DEFAULT_OUTPUT_FILENAME = f"{DEFAULT_ARCHIVE_ROOT_NAME}-portable.zip"
+OLLAMA_BUNDLE_REL_DIR = "runtime/ollama"
+OllamaBundleMode = Literal["none", "lite", "cuda12", "full"]
+_VALID_OLLAMA_MODES: tuple[str, ...] = ("none", "lite", "cuda12", "full")
 
 # 배포본에 포함할 명시적 화이트리스트 경로 (루트 기준)
 _ROOT_FILES = (
@@ -51,7 +58,7 @@ _FORBIDDEN_NAMES = {
     ".ds_store",
     "thumbs.db",
 }
-_FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".pyd", ".log", ".tmp"}
+_FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".pyd", ".log", ".tmp", ".lnk"}
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,102 @@ class ReleaseBuildResult:
     sha256: str
     file_count: int
     size_bytes: int
+    ollama_bundle: OllamaBundleMode = "none"
+    ollama_file_count: int = 0
+
+
+def find_ollama_install_dir(explicit_dir: Path | None = None) -> Path | None:
+    """배포본에 동봉할 로컬 Ollama 설치 디렉터리를 탐지한다."""
+    if explicit_dir is not None:
+        candidate = explicit_dir.expanduser().resolve()
+        if (candidate / "ollama.exe").is_file() or (candidate / "ollama").is_file():
+            return candidate
+        return None
+
+    which_exe = shutil.which("ollama")
+    if which_exe:
+        parent = Path(which_exe).resolve().parent
+        if (parent / "ollama.exe").is_file() or (parent / "ollama").is_file():
+            return parent
+
+    if os.name == "nt":
+        candidates: list[Path] = []
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Programs" / "Ollama")
+        user_profile = os.environ.get("USERPROFILE", "").strip()
+        if user_profile:
+            candidates.append(Path(user_profile) / "AppData" / "Local" / "Programs" / "Ollama")
+        for cand in candidates:
+            if (cand / "ollama.exe").is_file():
+                return cand.resolve()
+
+    return None
+
+
+def collect_ollama_bundle_files(
+    ollama_dir: Path,
+    *,
+    mode: OllamaBundleMode = "lite",
+) -> list[tuple[Path, str]]:
+    """지정된 모드(lite/cuda12/full)에 따라 동봉할 포터블 Ollama 런타임 파일 목록을 수집한다."""
+    if mode == "none":
+        return []
+    if mode not in _VALID_OLLAMA_MODES:
+        raise ValueError(f"지원하지 않는 Ollama 번들 모드입니다: {mode!r}")
+
+    base_dir = ollama_dir.resolve()
+    exe_path = base_dir / "ollama.exe"
+    if not exe_path.is_file():
+        unix_exe = base_dir / "ollama"
+        if unix_exe.is_file():
+            exe_path = unix_exe
+        else:
+            raise FileNotFoundError(
+                f"Ollama 실행 파일(ollama.exe)을 찾을 수 없습니다: {base_dir}"
+            )
+
+    collected: list[tuple[Path, str]] = [
+        (exe_path, f"{OLLAMA_BUNDLE_REL_DIR}/{exe_path.name}")
+    ]
+
+    lib_ollama_dir = base_dir / "lib" / "ollama"
+    if lib_ollama_dir.is_dir():
+        for entry in sorted(lib_ollama_dir.iterdir()):
+            name_lower = entry.name.lower()
+            if entry.is_file():
+                if entry.suffix.lower() in _FORBIDDEN_SUFFIXES:
+                    continue
+                if name_lower in _FORBIDDEN_NAMES:
+                    continue
+                collected.append((entry, f"{OLLAMA_BUNDLE_REL_DIR}/lib/ollama/{entry.name}"))
+                continue
+
+            if not entry.is_dir():
+                continue
+
+            include_dir = False
+            if mode == "full":
+                include_dir = True
+            elif mode == "lite":
+                include_dir = name_lower == "vulkan"
+            elif mode == "cuda12":
+                include_dir = name_lower == "vulkan" or name_lower.startswith("cuda_v12")
+
+            if not include_dir:
+                continue
+
+            for sub_file in sorted(entry.rglob("*")):
+                if not sub_file.is_file():
+                    continue
+                if sub_file.suffix.lower() in _FORBIDDEN_SUFFIXES:
+                    continue
+                if sub_file.name.lower() in _FORBIDDEN_NAMES:
+                    continue
+                rel_sub = sub_file.relative_to(base_dir).as_posix()
+                collected.append((sub_file, f"{OLLAMA_BUNDLE_REL_DIR}/{rel_sub}"))
+
+    return collected
 
 
 def _normalize_line_endings(rel_posix: str, raw_bytes: bytes) -> bytes:
@@ -130,7 +233,12 @@ def collect_release_files(
     return collected
 
 
-def verify_release_zip(zip_path: Path, *, archive_root: str = DEFAULT_ARCHIVE_ROOT_NAME) -> int:
+def verify_release_zip(
+    zip_path: Path,
+    *,
+    archive_root: str = DEFAULT_ARCHIVE_ROOT_NAME,
+    expect_ollama: bool = False,
+) -> int:
     """생성된 배포 ZIP에 민감정보·캐시·런타임 데이터가 없고 필수 실행 파일이 정상인지 검증한다."""
     required_entries = {
         f"{archive_root}/app.py",
@@ -158,6 +266,16 @@ def verify_release_zip(zip_path: Path, *, archive_root: str = DEFAULT_ARCHIVE_RO
         if missing:
             raise RuntimeError(f"배포본에 필수 파일이 누락되었습니다: {missing}")
 
+        if expect_ollama:
+            has_ollama_exe = (
+                f"{archive_root}/{OLLAMA_BUNDLE_REL_DIR}/ollama.exe" in names
+                or f"{archive_root}/{OLLAMA_BUNDLE_REL_DIR}/ollama" in names
+            )
+            if not has_ollama_exe:
+                raise RuntimeError(
+                    f"배포본에 동봉 Ollama 실행 파일({OLLAMA_BUNDLE_REL_DIR}/ollama.exe)이 누락되었습니다."
+                )
+
         for name in names:
             parts = Path(name).parts
             lower_parts = [p.lower() for p in parts]
@@ -169,6 +287,8 @@ def verify_release_zip(zip_path: Path, *, archive_root: str = DEFAULT_ARCHIVE_RO
                 base_lower.startswith(".env") and base_lower != ".env.example"
             ):
                 raise RuntimeError(f"민감 설정 파일(.env 등)이 배포본에 포함되었습니다: {name}")
+            if base_lower.startswith("unins000") or base_lower.endswith(".lnk"):
+                raise RuntimeError(f"불필요한 설치/바로가기 파일이 배포본에 포함되었습니다: {name}")
             if len(parts) >= 3 and parts[1] == "workspace" and base_lower != ".gitkeep":
                 raise RuntimeError(f"로컬 런타임 작업 파일이 배포본에 포함되었습니다: {name}")
 
@@ -187,23 +307,54 @@ def verify_release_zip(zip_path: Path, *, archive_root: str = DEFAULT_ARCHIVE_RO
         return len(names)
 
 
+def _compute_file_sha256(path: Path) -> str:
+    """대용량 ZIP 파일도 메모리 부담 없이 SHA-256 해시를 계산한다."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def build_release_package(
     *,
     source_root: Path = PROJECT_ROOT,
     output_zip: Path | None = None,
     archive_root: str = DEFAULT_ARCHIVE_ROOT_NAME,
     include_tests: bool = True,
+    ollama_bundle: OllamaBundleMode = "none",
+    ollama_dir: Path | None = None,
 ) -> ReleaseBuildResult:
     """포터블 ZIP 배포 패키지와 SHA-256 체크섬 파일을 생성하고 무결성을 검증한다."""
+    if ollama_bundle not in _VALID_OLLAMA_MODES:
+        raise ValueError(f"지원하지 않는 Ollama 번들 모드입니다: {ollama_bundle!r}")
+
     dist_dir = source_root / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
     target_zip = (output_zip or (dist_dir / DEFAULT_OUTPUT_FILENAME)).resolve()
     target_zip.parent.mkdir(parents=True, exist_ok=True)
 
     files = collect_release_files(source_root, include_tests=include_tests)
+    ollama_files: list[tuple[Path, str]] = []
+    if ollama_bundle != "none":
+        resolved_ollama_dir = find_ollama_install_dir(ollama_dir)
+        if resolved_ollama_dir is None:
+            raise FileNotFoundError(
+                "포터블 배포본에 포함할 로컬 Ollama 설치 경로를 찾지 못했습니다. "
+                "Ollama를 설치하거나 --ollama-dir <경로>를 지정해 주세요 "
+                "(Ollama 없이 빌드하려면 --ollama-bundle none)."
+            )
+        ollama_files = collect_ollama_bundle_files(resolved_ollama_dir, mode=ollama_bundle)
+
     tmp_zip = target_zip.with_suffix(".zip.tmp")
 
-    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    with zipfile.ZipFile(
+        tmp_zip,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+        compresslevel=6,
+        allowZip64=True,
+    ) as zf:
         for file_path, rel_posix in files:
             raw_bytes = file_path.read_bytes()
             payload = _normalize_line_endings(rel_posix, raw_bytes)
@@ -211,15 +362,26 @@ def build_release_package(
             is_exec = rel_posix.lower().endswith(".sh")
             zf.writestr(_make_zip_info(arcname, is_executable=is_exec), payload)
 
+        for file_path, rel_posix in ollama_files:
+            arcname = f"{archive_root}/{rel_posix}"
+            is_exec = rel_posix.lower().endswith((".exe", "/ollama"))
+            info = _make_zip_info(arcname, is_executable=is_exec)
+            with file_path.open("rb") as src_fh, zf.open(info, "w") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+
         # 빈 workspace 하위 폴더 구조(.gitkeep) 강제 생성
         for sub in _WORKSPACE_SUBDIRS:
             arcname = f"{archive_root}/workspace/{sub}/.gitkeep"
             zf.writestr(_make_zip_info(arcname, is_executable=False), b"")
 
     tmp_zip.replace(target_zip)
-    entry_count = verify_release_zip(target_zip, archive_root=archive_root)
+    entry_count = verify_release_zip(
+        target_zip,
+        archive_root=archive_root,
+        expect_ollama=(ollama_bundle != "none"),
+    )
 
-    digest = hashlib.sha256(target_zip.read_bytes()).hexdigest()
+    digest = _compute_file_sha256(target_zip)
     sha256_path = target_zip.with_suffix(target_zip.suffix + ".sha256")
     sha256_path.write_text(f"{digest}  {target_zip.name}\n", encoding="utf-8")
 
@@ -229,6 +391,8 @@ def build_release_package(
         sha256=digest,
         file_count=entry_count,
         size_bytes=target_zip.stat().st_size,
+        ollama_bundle=ollama_bundle,
+        ollama_file_count=len(ollama_files),
     )
 
 
@@ -245,18 +409,37 @@ def main() -> int:
         action="store_true",
         help="tests/ 디렉터리를 배포본에서 제외",
     )
+    parser.add_argument(
+        "--ollama-bundle",
+        choices=_VALID_OLLAMA_MODES,
+        default="lite",
+        help=(
+            "포터블 Ollama 런타임 동봉 범위 "
+            "(lite=CPU+Vulkan 기본값, cuda12=CPU+Vulkan+CUDA12, full=전체, none=미포함)"
+        ),
+    )
+    parser.add_argument(
+        "--ollama-dir",
+        type=Path,
+        default=None,
+        help="Ollama 설치 디렉터리 수동 지정 (생략 시 시스템 설치 경로 자동 탐지)",
+    )
     args = parser.parse_args()
 
     res = build_release_package(
         output_zip=args.output,
         include_tests=not args.no_tests,
+        ollama_bundle=args.ollama_bundle,
+        ollama_dir=args.ollama_dir,
     )
-    size_kb = res.size_bytes / 1024.0
+    size_mb = res.size_bytes / (1024.0 * 1024.0)
+    size_label = f"{size_mb:,.2f} MB" if size_mb >= 1.0 else f"{res.size_bytes / 1024.0:,.1f} KB"
     print("============================================================")
     print("  Portable Release Package Built & Verified Successfully!")
     print("============================================================")
     print(f"  ZIP Path   : {res.zip_path}")
-    print(f"  Size       : {size_kb:,.1f} KB ({res.file_count} files)")
+    print(f"  Size       : {size_label} ({res.file_count} files)")
+    print(f"  Ollama     : {res.ollama_bundle} ({res.ollama_file_count} files)")
     print(f"  SHA-256    : {res.sha256}")
     print(f"  Checksum   : {res.sha256_path}")
     print("============================================================")

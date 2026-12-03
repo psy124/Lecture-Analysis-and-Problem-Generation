@@ -25,6 +25,8 @@ OLLAMA_HEALTH_URL = f"http://{OLLAMA_DEFAULT_HOST}:{OLLAMA_DEFAULT_PORT}/api/tag
 OLLAMA_PULL_URL = f"http://{OLLAMA_DEFAULT_HOST}:{OLLAMA_DEFAULT_PORT}/api/pull"
 LM_STUDIO_DEFAULT_BASE_URL = "http://localhost:1234/v1"
 LM_STUDIO_MODELS_URL = "http://127.0.0.1:1234/v1/models"
+BUNDLED_OLLAMA_REL_DIR = Path("runtime") / "ollama"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _EMBED_SKIP_KEYWORDS = ("embed", "rerank", "whisper", "tts", "clip")
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:]{0,199}$")
 
@@ -82,8 +84,48 @@ def is_ollama_default_url(base_url: str) -> bool:
     return port == OLLAMA_DEFAULT_PORT
 
 
-def find_ollama_executable() -> str | None:
-    """PATH 및 운영체제 기본 설치 경로에서 ollama 실행 파일을 찾는다."""
+def find_bundled_ollama_executable(project_root: Path | None = None) -> str | None:
+    """배포본 내부(runtime/ollama/)에 동봉된 포터블 Ollama 실행 파일을 찾는다."""
+    root = (project_root or _PROJECT_ROOT).resolve()
+    ollama_dir = root / BUNDLED_OLLAMA_REL_DIR
+    candidates = (
+        [ollama_dir / "ollama.exe", ollama_dir / "ollama"]
+        if os.name == "nt"
+        else [ollama_dir / "ollama"]
+    )
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _is_bundled_ollama_path(executable: str, project_root: Path | None = None) -> bool:
+    """실행 파일 경로가 배포본 내부 runtime/ollama/인지 판별한다."""
+    if not executable:
+        return False
+    try:
+        bundled_dir = ((project_root or _PROJECT_ROOT).resolve() / BUNDLED_OLLAMA_REL_DIR).resolve()
+        exe_path = Path(executable).resolve()
+        return bundled_dir == exe_path.parent or bundled_dir in exe_path.parents
+    except OSError:
+        return False
+
+
+def _has_vulkan_only_backends(executable: str) -> bool:
+    """CUDA/ROCm 없이 Vulkan 백엔드만 동봉된 경량 런타임인지 판별한다."""
+    lib_dir = Path(executable).parent / "lib" / "ollama"
+    if not lib_dir.is_dir():
+        return False
+    has_vulkan = (lib_dir / "vulkan").is_dir()
+    has_cuda_or_rocm = any(
+        child.is_dir() and (child.name.lower().startswith("cuda") or child.name.lower().startswith("rocm"))
+        for child in lib_dir.iterdir()
+    )
+    return has_vulkan and not has_cuda_or_rocm
+
+
+def find_ollama_executable(project_root: Path | None = None) -> str | None:
+    """PATH, 운영체제 기본 설치 경로, 배포본 동봉(runtime/ollama/) 순으로 ollama 실행 파일을 찾는다."""
     found = shutil.which("ollama")
     if found:
         return found
@@ -106,7 +148,7 @@ def find_ollama_executable() -> str | None:
             if Path(candidate).is_file():
                 return candidate
 
-    return None
+    return find_bundled_ollama_executable(project_root=project_root)
 
 
 def is_ollama_running(
@@ -151,6 +193,8 @@ def ensure_ollama_running(
 
     spawn_env = os.environ.copy()
     spawn_env.setdefault("OLLAMA_CONTEXT_LENGTH", "16384")
+    if _has_vulkan_only_backends(ollama_exe):
+        spawn_env.setdefault("OLLAMA_VULKAN", "1")
 
     popen_kwargs: dict[str, object] = {
         "stdin": subprocess.DEVNULL,
@@ -159,6 +203,9 @@ def ensure_ollama_running(
         "close_fds": True,
         "env": spawn_env,
     }
+    exe_parent = Path(ollama_exe).parent
+    if exe_parent.is_dir():
+        popen_kwargs["cwd"] = str(exe_parent)
     if os.name == "nt":
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
@@ -566,9 +613,14 @@ def _console_pull_progress() -> Callable[[OllamaPullProgress], None]:
 def main() -> int:
     """런처(run.bat / run.sh)에서 호출하는 CLI 엔트리포인트."""
     result = ensure_ollama_running()
+    started_msg = (
+        "[Ollama] Started bundled portable server at http://127.0.0.1:11434"
+        if _is_bundled_ollama_path(result.executable)
+        else "[Ollama] Started local server at http://127.0.0.1:11434"
+    )
     status_prefix = {
         "already_running": "[Ollama] Already running at http://127.0.0.1:11434",
-        "started": "[Ollama] Started local server at http://127.0.0.1:11434",
+        "started": started_msg,
         "starting": "[Ollama] Server startup initiated (warming up in background)...",
         "not_installed": "[Ollama] Not installed - skipping auto-start (Mock/API mode still works).",
         "skipped_policy": "[Ollama] Auto-start skipped by external deployment policy.",

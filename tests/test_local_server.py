@@ -82,6 +82,49 @@ def test_ensure_ollama_running_not_installed(monkeypatch: pytest.MonkeyPatch):
     assert res.is_ready is False
 
 
+def test_find_ollama_executable_falls_back_to_bundled_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """시스템에 Ollama가 설치되어 있지 않으면 배포본 동봉(runtime/ollama/) 실행 파일을 자동 탐지한다."""
+    monkeypatch.setattr(local_server.shutil, "which", lambda _: None)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty_local"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "empty_profile"))
+
+    bundled_dir = tmp_path / "runtime" / "ollama"
+    bundled_dir.mkdir(parents=True)
+    exe_name = "ollama.exe" if local_server.os.name == "nt" else "ollama"
+    bundled_exe = bundled_dir / exe_name
+    bundled_exe.write_bytes(b"fake-ollama")
+
+    found = local_server.find_ollama_executable(project_root=tmp_path)
+    assert found == str(bundled_exe.resolve())
+    assert local_server._is_bundled_ollama_path(found, project_root=tmp_path) is True
+
+
+def test_ensure_ollama_running_enables_vulkan_for_lite_bundled_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """CPU+Vulkan 경량 번들 런타임 실행 시 OLLAMA_VULKAN=1과 실행 디렉터리(cwd)를 자동 설정한다."""
+    monkeypatch.setenv("EXTERNAL_DEPLOYMENT", "false")
+    monkeypatch.delenv("OLLAMA_VULKAN", raising=False)
+
+    bundled_dir = tmp_path / "runtime" / "ollama"
+    (bundled_dir / "lib" / "ollama" / "vulkan").mkdir(parents=True)
+    exe_path = bundled_dir / "ollama.exe"
+    exe_path.write_bytes(b"fake-ollama")
+
+    health_checks = iter([False, True])
+    monkeypatch.setattr(local_server, "is_ollama_running", lambda **_: next(health_checks, True))
+    monkeypatch.setattr(local_server, "find_ollama_executable", lambda: str(exe_path))
+    popen_mock = MagicMock()
+    monkeypatch.setattr(local_server.subprocess, "Popen", popen_mock)
+
+    res = local_server.ensure_ollama_running(wait_timeout_sec=2.0, poll_interval_sec=0.05)
+    assert res.status == "started"
+    assert popen_mock.call_args.kwargs["env"]["OLLAMA_VULKAN"] == "1"
+    assert popen_mock.call_args.kwargs["cwd"] == str(bundled_dir)
+
+
 def test_launchers_invoke_local_server_module():
     run_bat = (PROJECT_ROOT / "run.bat").read_text(encoding="utf-8")
     run_sh = (PROJECT_ROOT / "run.sh").read_text(encoding="utf-8")
